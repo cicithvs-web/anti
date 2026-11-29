@@ -27,6 +27,7 @@ const BG_POLL_MS = 500;
 const BG_STABILIZE_MS = 2500;
 const SUBAGENT_START_GRACE_MS = 20_000;
 const SUBAGENT_SILENT_GRACE_MS = 4000;
+const TIMER_EXPIRE_GRACE_MS = 15_000;
 
 // ---------- util ----------
 function mapUsage(u) {
@@ -80,9 +81,16 @@ const isTerminalStep = (step) => {
   return step.type === 'PLANNER_RESPONSE' && step.status === 'DONE' && !(step.tool_calls && step.tool_calls.length > 0);
 };
 
+const unquote = (v) => (typeof v === 'string' ? v.trim().replace(/^"|"$/g, '') : v);
+
 function hasDaemonCallArg(tc) {
-  const v = tc?.args?.IsDaemon;
+  const v = unquote(tc?.args?.IsDaemon);
   return v === true || v === 'true';
+}
+
+function matchesTimerCondition(cond, sender) {
+  if (!cond || !sender || sender === 'system') return false;
+  return cond === 'any' || cond === sender || sender.endsWith(`/${cond}`);
 }
 
 /**
@@ -100,28 +108,41 @@ export function inspectBackgroundState(brainDir, convId, baseline, now, tracker,
   const steps = tr.steps.slice(Math.max(0, baseline));
   if (!steps.length) return { busy: false, maxMtimeMs };
 
-  const daemonTaskHints = new Set(); // index step tool_calls yg IsDaemon=true
-  const pendingTasks = new Set();
-  const subagents = new Map(); // subId -> { createdAt, killed }
+  const pendingTasks = new Map(); // taskId -> { timerCondition, expiresAtMs, isCron, maxIterations, fires }
+  const subagents = new Map(); // subId -> { killed }
   const receivedFrom = new Map(); // senderId -> { lastIdx, count }
+  let pendingCalls = []; // antrean FIFO tool_calls dari PLANNER_RESPONSE terakhir
   let sawBackgroundWork = false;
+
+  const cancelMatchingTimers = (sender) => {
+    for (const [tid, meta] of pendingTasks.entries()) {
+      if (matchesTimerCondition(meta.timerCondition, sender)) {
+        pendingTasks.delete(tid);
+      }
+    }
+  };
 
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i];
     const content = String(st.content || '');
+    const stepTs = (st.created_at && Date.parse(st.created_at))
+      || Date.parse(/Created At:\s*(\S+)/.exec(content)?.[1] || '')
+      || 0;
     const tcs = Array.isArray(st.tool_calls) ? st.tool_calls : [];
 
+    if (st.type === 'USER_INPUT' || st.type === 'PLANNER_RESPONSE') {
+      pendingCalls = [];
+    }
+
     for (const tc of tcs) {
-      if ((tc.name === 'run_command' || tc.name === 'schedule') && hasDaemonCallArg(tc)) {
-        daemonTaskHints.add(st.step_index);
-      }
+      pendingCalls.push(tc);
       if (tc.name === 'manage_task') {
-        const act = String(tc.args?.Action || '').replace(/^"|"$/g, '');
-        const tid = String(tc.args?.TaskId || '').replace(/^"|"$/g, '');
+        const act = String(unquote(tc.args?.Action) || '');
+        const tid = String(unquote(tc.args?.TaskId) || '');
         if (act === 'kill' && tid) pendingTasks.delete(tid);
       }
       if (tc.name === 'manage_subagents') {
-        const act = String(tc.args?.Action || '').replace(/^"|"$/g, '');
+        const act = String(unquote(tc.args?.Action) || '');
         if (act === 'kill_all') {
           for (const v of subagents.values()) v.killed = true;
         } else if (act === 'kill') {
@@ -133,20 +154,44 @@ export function inspectBackgroundState(brainDir, convId, baseline, now, tracker,
       }
     }
 
+    const matchedCall = st.type === 'GENERIC' ? pendingCalls.shift() : null;
+
+    // Jika manage_task melaporkan task sudah berhenti/selesai, hapus dari pendingTasks
+    if (st.type === 'GENERIC' && matchedCall?.name === 'manage_task') {
+      const tid = String(unquote(matchedCall.args?.TaskId) || '');
+      if (tid && (/Status:\s*(?:DONE|FAILED|CANCELLED|KILLED|STOPPED)\b/i.test(content)
+        || content.includes('task is not running'))) {
+        pendingTasks.delete(tid);
+      }
+    }
+
     // Background task diluncurkan (run_command async / run_workflow / schedule)
     const tm = /Tool is running as a background task with task id:\s*([^\s]+)/.exec(content);
     if (tm && st.type === 'GENERIC') {
       const tid = tm[1];
-      // Cek apakah step PLANNER_RESPONSE tepat sebelum ini menandai IsDaemon=true
-      let isDaemon = false;
-      for (let j = i - 1; j >= 0; j--) {
-        if (steps[j].type === 'PLANNER_RESPONSE') {
-          if (daemonTaskHints.has(steps[j].step_index)) isDaemon = true;
-          break;
-        }
-      }
+      const isDaemon = hasDaemonCallArg(matchedCall);
       if (!isDaemon) {
-        pendingTasks.add(tid);
+        let timerCondition = null;
+        let expiresAtMs = null;
+        let isCron = false;
+        let maxIterations = 0;
+
+        if (matchedCall?.name === 'schedule') {
+          const cond = String(unquote(matchedCall.args?.TimerCondition) || '').trim();
+          if (cond && cond !== 'never') timerCondition = cond;
+
+          isCron = Boolean(String(unquote(matchedCall.args?.CronExpression) || '').trim());
+          const maxIter = Number(unquote(matchedCall.args?.MaxIterations));
+          if (Number.isFinite(maxIter) && maxIter > 0) maxIterations = maxIter;
+
+          const durSec = Number(unquote(matchedCall.args?.DurationSeconds));
+          if (!isCron && Number.isFinite(durSec) && durSec > 0) {
+            const baseTs = stepTs > 0 ? stepTs : now;
+            expiresAtMs = baseTs + durSec * 1000 + TIMER_EXPIRE_GRACE_MS;
+          }
+        }
+
+        pendingTasks.set(tid, { timerCondition, expiresAtMs, isCron, maxIterations, fires: 0 });
         sawBackgroundWork = true;
       }
     }
@@ -164,22 +209,73 @@ export function inspectBackgroundState(brainDir, convId, baseline, now, tracker,
       }
     }
 
-    // Pesan reactive wakeup dari task / subagent
+    // Pesan reactive wakeup dari task / subagent / notice sistem
     if (st.type === 'SYSTEM_MESSAGE') {
-      const snd = /sender=([^\s\]]+)/g;
+      if (content.includes('All your subagents and background tasks have been stopped')) {
+        pendingTasks.clear();
+        for (const v of subagents.values()) v.killed = true;
+      }
+
+      const msgRe = /\[Message\]\s+timestamp=\S+\s+sender=([^\s\]]+)\s+priority=\S+\s+content=([\s\S]*?)(?=\n\[Message\]\s+timestamp=|<\/SYSTEM_MESSAGE>|$)/g;
       let m;
-      while ((m = snd.exec(content)) !== null) {
+      let matchedStructured = false;
+      while ((m = msgRe.exec(content)) !== null) {
+        matchedStructured = true;
         const sender = m[1];
+        const body = m[2].trim();
+        if (sender === 'system') continue;
+
         const prev = receivedFrom.get(sender);
         receivedFrom.set(sender, { lastIdx: i, count: (prev?.count || 0) + 1 });
-        pendingTasks.delete(sender);
         sawBackgroundWork = true;
+
+        // Batalkan otomatis semua schedule yg TimerCondition-nya terpenuhi oleh pesan ini
+        cancelMatchingTimers(sender);
+
+        // Abaikan penghapusan jika hanya notifikasi antara "Background command is still running after ..."
+        const stillRunning = /^Background command is still running after \d+/i.test(body);
+        if (!stillRunning) {
+          const meta = pendingTasks.get(sender);
+          if (meta?.isCron) {
+            meta.fires += 1;
+            if (meta.maxIterations > 0 && meta.fires >= meta.maxIterations) {
+              pendingTasks.delete(sender);
+            }
+          } else {
+            pendingTasks.delete(sender);
+          }
+        }
       }
+
+      // Fallback jika ada format SYSTEM_MESSAGE lama yang tidak memakai header standar [Message]
+      if (!matchedStructured) {
+        const snd = /sender=([^\s\]]+)/g;
+        while ((m = snd.exec(content)) !== null) {
+          const sender = m[1];
+          if (sender === 'system') continue;
+          const prev = receivedFrom.get(sender);
+          receivedFrom.set(sender, { lastIdx: i, count: (prev?.count || 0) + 1 });
+          cancelMatchingTimers(sender);
+          if (!/Background command is still running after \d+/i.test(content)) {
+            pendingTasks.delete(sender);
+          }
+          sawBackgroundWork = true;
+        }
+      }
+
       const fin = /Task id "([^"]+)" (?:finished|failed|cancelled|stopped)/g;
       while ((m = fin.exec(content)) !== null) {
+        cancelMatchingTimers(m[1]);
         pendingTasks.delete(m[1]);
         sawBackgroundWork = true;
       }
+    }
+  }
+
+  // Fallback pengaman: bersihkan timer one-shot yang durasinya sudah lewat
+  for (const [tid, meta] of pendingTasks.entries()) {
+    if (meta.expiresAtMs && now >= meta.expiresAtMs) {
+      pendingTasks.delete(tid);
     }
   }
 
