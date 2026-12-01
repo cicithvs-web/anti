@@ -11,6 +11,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 try { process.loadEnvFile(path.join(__dirname, '../.env')); } catch {}
 
 const agy = await import('./agy.js');
+const kiro = await import('./kiro.js');
+const modelLocks = await import('./modelLocks.js');
 const agySandbox = await import('./sandboxManager.js');
 const jobs = await import('./jobs.js');
 const { buildElicitationAnswer } = await import('./acpClient.js');
@@ -459,8 +461,9 @@ function promptWithAttachments(text, files = []) {
 }
 
 // ---------- STATUS ----------
-app.get('/api/status', (req, res) => {
+app.get('/api/status', async (req, res) => {
   const admin = isAdmin(req);
+  const kiroStatus = await kiro.getKiroStatus(admin);
   res.json({
     ok: true,
     email: agy.whoamiEmail(),
@@ -472,18 +475,71 @@ app.get('/api/status', (req, res) => {
     adminEnabled: ADMIN_ENABLED,
     isAdmin: admin,
     login: admin ? agy.getLoginState() : null,
+    kiro: kiroStatus,
+    lockedModels: modelLocks.listLockedKeys(),
     limits: { files: MAX_UPLOAD_FILES, fileSizeMb: MAX_UPLOAD_MB },
   });
 });
 
-// ---------- MODELS (agy models) ----------
+// ---------- MODELS (agy & kiro) ----------
 // Cache per akun dengan TTL 10 menit + dedupe request bersamaan; ?refresh=1 ambil realtime.
 // Daftar kosong tidak menimpa cache lama (misal saat timeout sementara).
 const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 let modelsCache = { email: undefined, at: 0, models: null, pending: null };
+let kiroModelsCache = { email: undefined, at: 0, models: null, pending: null };
 app.get('/api/models', async (req, res) => {
-  const email = agy.whoamiEmail() || null;
+  const reqProvider = String(req.query.provider || 'agy').toLowerCase();
   const force = !!req.query.refresh;
+
+  if (reqProvider === 'kiro') {
+    const kiroSt = await kiro.getKiroStatus(false);
+    const email = kiroSt.email || null;
+    const fresh = kiroModelsCache.email === email
+      && Array.isArray(kiroModelsCache.models) && kiroModelsCache.models.length > 0
+      && Date.now() - kiroModelsCache.at < MODELS_CACHE_TTL_MS;
+
+    if (force || !fresh) {
+      if (!kiroModelsCache.pending || kiroModelsCache.email !== email) {
+        const prevModels = kiroModelsCache.email === email && Array.isArray(kiroModelsCache.models)
+          ? kiroModelsCache.models : null;
+        const prevAt = kiroModelsCache.email === email ? kiroModelsCache.at : 0;
+        kiroModelsCache.email = email;
+        kiroModelsCache.pending = kiro.listKiroModels()
+          .then((list) => {
+            if (Array.isArray(list) && list.length > 0) {
+              kiroModelsCache = { email, at: Date.now(), models: list, pending: null };
+            } else {
+              kiroModelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+            }
+            return kiroModelsCache.models;
+          })
+          .catch(() => {
+            kiroModelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+            return kiroModelsCache.models;
+          });
+      }
+      const list = await kiroModelsCache.pending;
+      return res.json({
+        ok: true,
+        provider: 'kiro',
+        email,
+        models: modelLocks.decorateModelsWithLocks('kiro', list || []),
+        default: kiro.DEFAULT_KIRO_MODEL,
+        at: kiroModelsCache.at || null,
+      });
+    }
+    return res.json({
+      ok: true,
+      provider: 'kiro',
+      email,
+      models: modelLocks.decorateModelsWithLocks('kiro', kiroModelsCache.models),
+      default: kiro.DEFAULT_KIRO_MODEL,
+      at: kiroModelsCache.at || null,
+      cached: true,
+    });
+  }
+
+  const email = agy.whoamiEmail() || null;
   const fresh = modelsCache.email === email
     && Array.isArray(modelsCache.models) && modelsCache.models.length > 0
     && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS;
@@ -511,20 +567,38 @@ app.get('/api/models', async (req, res) => {
     const list = await modelsCache.pending;
     return res.json({
       ok: true,
+      provider: 'agy',
       email,
-      models: list || [],
+      models: modelLocks.decorateModelsWithLocks('agy', list || []),
       default: agy.DEFAULT_MODEL,
       at: modelsCache.at || null,
     });
   }
   res.json({
     ok: true,
+    provider: 'agy',
     email,
-    models: modelsCache.models,
+    models: modelLocks.decorateModelsWithLocks('agy', modelsCache.models),
     default: agy.DEFAULT_MODEL,
     at: modelsCache.at || null,
     cached: true,
   });
+});
+
+// Kelola kunci model AI per provider (khusus pemegang ADMIN_TOKEN)
+app.post('/api/admin/models/locks', requireAdmin, (req, res) => {
+  const { provider = 'agy', action, modelId, allModelIds } = req.body || {};
+  try {
+    const lockedModels = modelLocks.applyLockAction({
+      provider: provider === 'kiro' ? 'kiro' : 'agy',
+      action: String(action || ''),
+      modelId: modelId ? String(modelId) : '',
+      allModelIds: Array.isArray(allModelIds) ? allModelIds.slice(0, 200).map(String) : [],
+    });
+    res.json({ ok: true, lockedModels });
+  } catch (e) {
+    res.status(400).json({ ok: false, error: e.message || 'Gagal memperbarui kunci model.' });
+  }
 });
 
 // ---------- CHAT ----------
@@ -580,17 +654,25 @@ app.post('/api/chat', upload.array('files', MAX_UPLOAD_FILES), async (req, res, 
 function toolLabel(name, p = {}, fallbackTitle = '') {
   const f = (x) => String(x || '').split('/').pop();
   const map = {
-    run_command: () => `Jalankan: ${p.CommandLine || ''}`,
-    read_file: () => `Baca file ${f(p.Path || p.AbsolutePath)}`,
-    view_file: () => `Baca file ${f(p.Path || p.AbsolutePath)}`,
-    write_file: () => `Tulis file ${f(p.Path || p.TargetFile)}`,
-    write_to_file: () => `Tulis file ${f(p.Path || p.TargetFile)}`,
-    replace_file_content: () => `Edit file ${f(p.Path || p.TargetFile)}`,
-    edit_file: () => `Edit file ${f(p.Path || p.TargetFile)}`,
-    list_dir: () => `Lihat isi folder ${f(p.Path || p.DirectoryPath) || '.'}`,
-    grep_search: () => `Cari "${p.Query || p.Pattern || ''}"`,
+    run_command: () => `Jalankan: ${p.CommandLine || p.command || ''}`,
+    execute_bash: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
+    shell: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
+    read_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
+    fs_read: () => `Baca file ${f(p.path || p.Path)}`,
+    view_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
+    write_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
+    fs_write: () => `Tulis file ${f(p.path || p.Path)}`,
+    write_to_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
+    replace_file_content: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
+    edit_file: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
+    list_dir: () => `Lihat isi folder ${f(p.Path || p.DirectoryPath || p.path) || '.'}`,
+    grep_search: () => `Cari "${p.Query || p.Pattern || p.pattern || ''}"`,
+    grep: () => `Cari "${p.pattern || p.query || ''}"`,
+    glob: () => `Cari file "${p.pattern || p.path || ''}"`,
     search_web: () => `Cari di web: ${p.query || p.Query || ''}`,
+    web_search: () => `Cari di web: ${p.query || p.Query || ''}`,
     read_url_content: () => `Buka ${p.Url || p.url || ''}`,
+    web_fetch: () => `Buka ${p.url || p.Url || ''}`,
     ask_question: () => {
       const qs = Array.isArray(p.questions) ? p.questions : [];
       return `Bertanya: ${qs[0]?.question || ''}${qs.length > 1 ? ` (+${qs.length - 1} pertanyaan)` : ''}`;
@@ -601,8 +683,8 @@ function toolLabel(name, p = {}, fallbackTitle = '') {
   };
   return (map[name] ? map[name]() : (fallbackTitle || name.replace(/_/g, ' '))).slice(0, 160);
 }
-const toolKind = (n) => /command|terminal/.test(n) ? 'terminal' : /write|edit|replace/.test(n) ? 'edit'
-  : /read|view|list|grep|find|search_file/.test(n) ? 'read' : /web|url|browser/.test(n) ? 'web'
+const toolKind = (n) => /command|terminal|bash|shell/.test(n) ? 'terminal' : /write|edit|replace/.test(n) ? 'edit'
+  : /read|view|list|grep|glob|find|search_file/.test(n) ? 'read' : /web|url|browser/.test(n) ? 'web'
   : /question/.test(n) ? 'question' : 'tool';
 
 // Respons NDJSON: replay event job mulai `since`, lalu ikuti event baru sampai `done`.
@@ -703,18 +785,29 @@ async function runChatJob(job, slug, prompt, st) {
   });
 
   try {
+    const isKiro = st.provider === 'kiro';
     if (agy.isQueueFull()) job.emit({ type: 'queued' });
     const r = await agy.runQueued(slug, () => {
       job.emit({ type: 'start' });
+      if (isKiro) {
+        return kiro.kiroPromptLive(slug, prompt, st.model, st.kiro_session_id, onEvent, signal);
+      }
       return agy.agyPromptLive(slug, prompt, st.model, st.conversation_id, onEvent, signal, { onQuestion });
     }, signal);
     const raw = r.raw_output || r.response || '';
     // Jangan tulis ulang state.json kalau obrolan sudah dihapus (cegah folder yatim setelah DELETE)
     if (job.deleted) {
-      if (r.conversation_id) agy.deleteConversationData(r.conversation_id);
+      if (r.conversation_id) {
+        if (isKiro) await kiro.deleteKiroSession(r.conversation_id);
+        else agy.deleteConversationData(r.conversation_id);
+      }
     } else {
-      if (r.conversation_id) st.conversation_id = r.conversation_id;
+      if (r.conversation_id) {
+        if (isKiro) st.kiro_session_id = r.conversation_id;
+        else st.conversation_id = r.conversation_id;
+      }
       if (r.usage) { st.last_usage = r.usage; st.last_model = st.model; st.last_ts = Date.now(); }
+      else { st.last_model = st.model; st.last_ts = Date.now(); }
       agy.writeState(slug, st);
     }
     const cancelled = signal.aborted || r.status === 'CANCELLED';
@@ -727,10 +820,15 @@ async function runChatJob(job, slug, prompt, st) {
     }
     job.emit({
       type: 'done', ok: !cancelled && r.status === 'SUCCESS', cancelled, timedOut,
+      provider: isKiro ? 'kiro' : 'agy',
       answer, model: st.model, usage: r.usage || null,
       durationSec: Math.round((Date.now() - started) / 1000),
       limit: lim ? { ...lim, resetIn: agy.extractResetIn(raw) } : null,
-      needLogin: !cancelled && (!!agy.extractLoginUrl(raw) || /not (logged|signed) in|login required|unauthenticated|auth(entication)? required/i.test(raw)),
+      needLogin: !cancelled && (
+        isKiro
+          ? /not (logged|signed) in|please log in|authentication required|session expired/i.test(raw)
+          : (!!agy.extractLoginUrl(raw) || /not (logged|signed) in|login required|unauthenticated|auth(entication)? required/i.test(raw))
+      ),
     });
   } catch (e) {
     job.emit({ type: 'done', ok: false, answer: `Error: ${e.message || e}`, durationSec: Math.round((Date.now() - started) / 1000) });
@@ -740,15 +838,11 @@ async function runChatJob(job, slug, prompt, st) {
 // Mulai job baru untuk chat ini, lalu stream event-nya.
 app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req, res) => {
   try {
-    const { chatId, text, model } = req.body || {};
+    const { chatId, text, model, provider: reqProvider } = req.body || {};
     // validasi & cek login DULU, baru simpan upload ke folder sesi (hindari file yatim)
     if ((!text || !String(text).trim()) && !req.files?.length) {
       cleanupTempFiles(req.files);
       return ndjsonOnce(res, { type: 'done', ok: false, answer: 'Error: teks atau file kosong' });
-    }
-    if (!agy.whoamiEmail()) {
-      cleanupTempFiles(req.files);
-      return ndjsonOnce(res, { type: 'done', ok: false, needLogin: true, answer: 'Belum login. Buka menu Akun → Login dengan Google.' });
     }
 
     const slug = agy.slugify(chatId || 'default');
@@ -757,11 +851,49 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
       return ndjsonOnce(res, { type: 'done', ok: false, busy: true, answer: 'Chat ini masih memproses pesan sebelumnya.' });
     }
 
+    // Tentukan provider obrolan (terkunci otomatis ke provider awal begitu obrolan sudah memiliki sesi)
+    const existingState = agy.readState(slug);
+    const hasStarted = !!(existingState.conversation_id || existingState.kiro_session_id);
+    const effectiveProvider = hasStarted
+      ? (existingState.provider === 'kiro' ? 'kiro' : 'agy')
+      : (reqProvider === 'kiro' || existingState.provider === 'kiro' ? 'kiro' : 'agy');
+    const candidateModel = model
+      || existingState.model
+      || (effectiveProvider === 'kiro' ? kiro.DEFAULT_KIRO_MODEL : agy.DEFAULT_MODEL);
+
+    // Tolak eksekusi jika user non-admin mencoba memakai model yang sedang dikunci
+    if (!isAdmin(req) && modelLocks.isModelLocked(effectiveProvider, candidateModel)) {
+      cleanupTempFiles(req.files);
+      return ndjsonOnce(res, {
+        type: 'done',
+        ok: false,
+        answer: 'Model ini tidak tersedia saat ini. Silakan pilih model lain.',
+      });
+    }
+
+    if (effectiveProvider === 'kiro') {
+      const kiroSt = await kiro.getKiroStatus(false);
+      if (!kiroSt.loggedIn) {
+        cleanupTempFiles(req.files);
+        return ndjsonOnce(res, {
+          type: 'done',
+          ok: false,
+          needLogin: true,
+          provider: 'kiro',
+          answer: 'Belum login ke Kiro CLI. Buka menu Akun → Login Kiro (Builder ID).',
+        });
+      }
+    } else if (!agy.whoamiEmail()) {
+      cleanupTempFiles(req.files);
+      return ndjsonOnce(res, { type: 'done', ok: false, needLogin: true, provider: 'agy', answer: 'Belum login. Buka menu Akun → Login dengan Google.' });
+    }
+
     const files = persistUploads(chatId, req.files);
     agy.topicDir(slug);
     const st = agy.readState(slug);
+    st.provider = effectiveProvider;
     if (model) st.model = model;
-    if (!st.model) st.model = agy.DEFAULT_MODEL;
+    if (!st.model) st.model = effectiveProvider === 'kiro' ? kiro.DEFAULT_KIRO_MODEL : agy.DEFAULT_MODEL;
     if (!st.title) st.title = (String(text || '').replace(/\s+/g, ' ').trim() || files[0]?.name || slug).slice(0, 80);
     agy.writeState(slug, st);
 
@@ -817,15 +949,20 @@ app.post('/api/chat/answer', (req, res) => {
   res.json({ ok: true });
 });
 
-// Hapus chat sepenuhnya: hentikan job, hapus container sandbox, folder sesi, & riwayat internal agy
+// Hapus chat sepenuhnya: hentikan job, hapus container sandbox, folder sesi, & riwayat internal agy/kiro
 app.delete('/api/chats/:chatId', async (req, res) => {
   const slug = agy.slugify(req.params.chatId);
   if (!slug || slug === 'default') return res.status(400).json({ ok: false, error: 'chatId tidak valid' });
   const convIds = new Set();
+  const kiroIds = new Set();
   const prevState = agy.readState(slug);
   if (prevState.conversation_id) convIds.add(prevState.conversation_id);
+  if (prevState.kiro_session_id) kiroIds.add(prevState.kiro_session_id);
   const activeJob = jobs.getJob(slug);
-  if (activeJob?.conversationId) convIds.add(activeJob.conversationId);
+  if (activeJob?.conversationId) {
+    if (prevState.provider === 'kiro') kiroIds.add(activeJob.conversationId);
+    else convIds.add(activeJob.conversationId);
+  }
 
   jobs.deleteJob(slug);
   const removed = await agySandbox.resetSandbox(slug);
@@ -836,25 +973,73 @@ app.delete('/api/chats/:chatId', async (req, res) => {
   }
   let agyDataRemoved = 0;
   for (const id of convIds) agyDataRemoved += agy.deleteConversationData(id);
-  res.json({ ok: true, slug, containerRemoved: removed, sessionDeleted: deletedDir, agyDataRemoved });
+  let kiroDataRemoved = 0;
+  for (const id of kiroIds) kiroDataRemoved += await kiro.deleteKiroSession(id);
+  res.json({ ok: true, slug, containerRemoved: removed, sessionDeleted: deletedDir, agyDataRemoved, kiroDataRemoved });
 });
 
-// reset percakapan 1 chat (hapus conversation_id & riwayat internal agy lama)
-app.post('/api/chat/reset', (req, res) => {
+// reset percakapan 1 chat (hapus conversation_id / kiro_session_id & riwayat internal lama)
+app.post('/api/chat/reset', async (req, res) => {
   const slug = agy.slugify(req.body?.chatId || 'default');
   const st = agy.readState(slug);
   const prevId = st.conversation_id;
+  const prevKiroId = st.kiro_session_id;
   delete st.conversation_id;
+  delete st.kiro_session_id;
   agy.writeState(slug, st);
   const agyDataRemoved = prevId ? agy.deleteConversationData(prevId) : 0;
-  res.json({ ok: true, agyDataRemoved });
+  const kiroDataRemoved = prevKiroId ? await kiro.deleteKiroSession(prevKiroId) : 0;
+  res.json({ ok: true, agyDataRemoved, kiroDataRemoved });
 });
 
-// ---------- QUOTA (/usage asli dari CLI) — dedupe request bersamaan; ?refresh=1 ambil realtime ----------
+// ---------- QUOTA (/usage asli dari CLI agy & kiro) — dedupe request bersamaan; ?refresh=1 ambil realtime ----------
 let quotaCache = { email: null, at: 0, groups: null, pending: null };
+let kiroQuotaCache = { email: null, at: 0, usage: null, pending: null };
 app.get('/api/quota', async (req, res) => {
+  const reqProvider = String(req.query.provider || 'agy').toLowerCase();
+
+  if (reqProvider === 'kiro') {
+    const kiroSt = await kiro.getKiroStatus(false);
+    if (!kiroSt.installed) return res.json({ ok: false, provider: 'kiro', error: 'kiro-cli belum terpasang.' });
+    const email = kiroSt.email;
+    if (!email) return res.json({ ok: false, provider: 'kiro', needLogin: true });
+
+    const fresh = kiroQuotaCache.email === email && kiroQuotaCache.usage && Date.now() - kiroQuotaCache.at < 15_000;
+    if (!fresh || req.query.refresh) {
+      if (!kiroQuotaCache.pending || kiroQuotaCache.email !== email) {
+        const prevUsage = kiroQuotaCache.email === email ? kiroQuotaCache.usage : null;
+        const prevAt = kiroQuotaCache.email === email ? kiroQuotaCache.at : 0;
+        kiroQuotaCache.email = email;
+        kiroQuotaCache.pending = kiro.getKiroQuota().then((usage) => {
+          if (usage) kiroQuotaCache = { email, at: Date.now(), usage, pending: null };
+          else kiroQuotaCache = { email, at: prevAt, usage: prevUsage, pending: null };
+          return kiroQuotaCache.usage;
+        }).catch(() => {
+          kiroQuotaCache = { email, at: prevAt, usage: prevUsage, pending: null };
+          return kiroQuotaCache.usage;
+        });
+      }
+      const usage = await kiroQuotaCache.pending;
+      return res.json({
+        ok: !!usage,
+        provider: 'kiro',
+        email,
+        usage: usage || null,
+        at: usage ? kiroQuotaCache.at : null,
+      });
+    }
+    return res.json({
+      ok: true,
+      provider: 'kiro',
+      email,
+      usage: kiroQuotaCache.usage,
+      at: kiroQuotaCache.at,
+      cached: true,
+    });
+  }
+
   const email = agy.whoamiEmail();
-  if (!email) return res.json({ ok: false, needLogin: true });
+  if (!email) return res.json({ ok: false, provider: 'agy', needLogin: true });
   const fresh = quotaCache.email === email && quotaCache.groups && Date.now() - quotaCache.at < 15_000;
   if (!fresh || req.query.refresh) {
     // dedupe: request bersamaan untuk akun yang sama cukup menunggu 1 eksekusi agy
@@ -881,6 +1066,21 @@ app.get('/api/login/status', requireAdmin, (req, res) =>
 app.post('/api/login/code', requireAdmin, (req, res) => res.json(agy.submitLoginCode(req.body?.code || '')));
 app.post('/api/login/cancel', requireAdmin, (req, res) => res.json(agy.cancelLogin()));
 app.post('/api/logout', requireAdmin, (req, res) => res.json(agy.logout()));
+
+// ---------- LOGIN / LOGOUT KIRO CLI (AWS Builder ID Device Flow — khusus admin) ----------
+app.post('/api/kiro/login', requireAdmin, async (req, res) => res.json(await kiro.startKiroLogin()));
+app.get('/api/kiro/login/status', requireAdmin, async (req, res) => {
+  const st = await kiro.getKiroStatus(true);
+  res.json({
+    ok: true,
+    active: st.login,
+    result: kiro.getLastKiroLoginResult(),
+    email: st.email,
+    authMethod: st.authMethod,
+  });
+});
+app.post('/api/kiro/login/cancel', requireAdmin, async (req, res) => res.json(await kiro.cancelKiroLogin()));
+app.post('/api/kiro/logout', requireAdmin, async (req, res) => res.json(await kiro.logoutKiro()));
 
 // ---------- SANDBOX (Docker per chat) ----------
 app.get('/api/sandbox/status', async (req, res) => {
@@ -925,7 +1125,7 @@ app.get('/api/admin/chats', requireAdmin, async (req, res) => {
   const chats = [];
   for (const slug of slugs) {
     const sessionRoot = path.join(agy.BASE, slug);
-    const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR);
+    const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
     const aj = activeMap.get(slug) || null;
     const sb = sandboxes.get(agySandbox.slugSafe(slug)) || null;
     if (aj) {
@@ -973,10 +1173,15 @@ app.get('/api/admin/chats/:chatId', requireAdmin, async (req, res) => {
     return res.status(404).json({ ok: false, error: 'Sesi tidak ditemukan.' });
   }
 
-  const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR);
-  const convId = sum.conversationId || runningJob?.conversationId || null;
-  const parsed = parseTranscriptMessages(BRAIN_DIR, convId, sessionRoot, { toolLabel, toolKind });
-  let messages = parsed.messages;
+  const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
+  let messages;
+  if (sum.provider === 'kiro') {
+    const kiroSessId = sum.kiroSessionId || runningJob?.conversationId || null;
+    messages = kiro.parseKiroTranscriptMessages(kiroSessId, sessionRoot, { toolLabel, toolKind }).messages;
+  } else {
+    const convId = sum.conversationId || runningJob?.conversationId || null;
+    messages = parseTranscriptMessages(BRAIN_DIR, convId, sessionRoot, { toolLabel, toolKind }).messages;
+  }
 
   if (runningJob) {
     // Sisipkan/ganti giliran yang masih berjalan dengan placeholder streaming agar klien bisa replay live dari seq 0
@@ -1087,7 +1292,7 @@ app.post('/api/library', (req, res) => {
       for (const ent of entries) {
         if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'default') continue;
         const sessionDir = path.join(agy.BASE, ent.name);
-        const sum = summarizeSession(ent.name, sessionDir, BRAIN_DIR);
+        const sum = summarizeSession(ent.name, sessionDir, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
         if (sum) chatInputs.push({ id: sum.id, title: sum.title, updatedAt: sum.updatedAt });
       }
     } catch (err) {
@@ -1110,6 +1315,7 @@ app.post('/api/library', (req, res) => {
     scope,
     chats: chatInputs,
     agy,
+    kiro,
     brainBaseDir: BRAIN_DIR,
     resolveChatFile,
   });
@@ -1260,7 +1466,7 @@ const IDLE_MIN = parseFloat(process.env.AGY_SANDBOX_IDLE_MIN || '30');
 if (IDLE_MIN > 0) {
   agySandbox.startIdleReaper({
     idleMs: IDLE_MIN * 60 * 1000,
-    isBusy: (slug) => jobs.isJobRunning(slug) || (slug === 'default' && !!agy.getLoginState()),
+    isBusy: (slug) => jobs.isJobRunning(slug) || (slug === 'default' && (!!agy.getLoginState() || !!kiro.getKiroLoginState())),
   });
 }
 

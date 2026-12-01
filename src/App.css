@@ -1178,3 +1178,146 @@ html[data-ime-anim="1"] .sheet.open { transition: none; }
   color: var(--muted);
 }
 .lib-empty-state.lib-err { color: var(--danger); }
+
+/* ====== PEMILIH PROVIDER DI MODELSHEET & AKUN MULTI-PROVIDER ====== */
+.model-prov-wrap {
+  padding-bottom: 12px;
+}
+.model-prov-pill {
+  width: 100%;
+}
+.lib-tab-btn.locked {
+  opacity: .72;
+}
+.prov-lock-ico {
+  flex: none;
+  color: var(--muted);
+}
+.model-row.active {
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.model-row .badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--accent);
+}
+.model-check-ico {
+  flex: none;
+  color: var(--accent);
+}
+.model-right-icons {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.model-lock-ico {
+  flex: none;
+  color: var(--muted);
+}
+.model-lock-ico.admin {
+  color: var(--accent);
+  opacity: .85;
+}
+.model-row.is-locked-user {
+  opacity: .46;
+  cursor: default;
+}
+.model-row.is-locked-user:active {
+  transform: none;
+}
+.model-lock-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.prov-newchat-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.account-section-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  margin: 0 4px 6px;
+}
+.account-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.account-btn-row .account-btn {
+  margin-bottom: 0;
+  padding: 11px 10px;
+  font-size: 14px;
+}
+.account-actions-group {
+  margin-bottom: 8px;
+}
+.kiro-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px dashed color-mix(in srgb, var(--accent) 50%, var(--border));
+}
+.kiro-code-label {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.kiro-code-val {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  color: var(--text);
+  text-align: center;
+}
+.kiro-code-copy {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.kiro-code-copy:active { transform: scale(.93); }
+
+.limit-prov-wrap {
+  margin-bottom: 12px;
+}
+.limit-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0 4px;
+}
+.limit-group-head .limit-group-name {
+  padding: 0;
+}
+.limit-plan-email {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 58%;
+}

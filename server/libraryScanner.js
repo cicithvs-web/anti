@@ -228,6 +228,50 @@ function getTranscriptExtracts(brainBaseDir, conversationId) {
   return val;
 }
 
+function getKiroTranscriptExtracts(kiro, kiroSessionId) {
+  if (!kiro || typeof kiro.readKiroTranscriptRawEntries !== 'function' || !kiroSessionId) {
+    return { assistantRefs: [], assistantLinks: [], userLinks: [] };
+  }
+  const info = kiro.readKiroTranscriptRawEntries(kiroSessionId);
+  if (!info) return { assistantRefs: [], assistantLinks: [], userLinks: [] };
+  const cacheKey = `kiro:${info.msgFile}:${info.stat.size}:${Math.trunc(info.stat.mtimeMs)}`;
+  const cached = transcriptCache.get(cacheKey);
+  if (cached) return cached;
+
+  const assistantRefs = [];
+  const assistantLinks = [];
+  const userLinks = [];
+  try {
+    const raw = fs.readFileSync(info.msgFile, 'utf8');
+    const lines = raw.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const s = lines[i].trim();
+      if (!s) continue;
+      if (!s.includes('"assistant"') && !s.includes('"user"')) continue;
+      let rec;
+      try { rec = JSON.parse(s); } catch { continue; }
+      const p = rec?.payload;
+      if (!p || typeof p.content !== 'string') continue;
+      if (p.type === 'assistant' && p.operationType !== 'Thought') {
+        const ex = extractAssistantCandidates(p.content);
+        assistantRefs.push(...ex.refs);
+        assistantLinks.push(...ex.links);
+      } else if (p.type === 'user') {
+        const { text } = parseUserRequest(p.content);
+        userLinks.push(...extractUserLinks(text));
+      }
+    }
+  } catch {}
+
+  const val = { assistantRefs, assistantLinks, userLinks };
+  if (transcriptCache.size >= MAX_TRANSCRIPT_CACHE) {
+    const firstKey = transcriptCache.keys().next().value;
+    if (firstKey !== undefined) transcriptCache.delete(firstKey);
+  }
+  transcriptCache.set(cacheKey, val);
+  return val;
+}
+
 function stripMulterUploadPrefix(filename) {
   // Format upload multer: <timestamp>-<8hex>-<safeName>
   const m = /^(\d{10,})-[a-zA-Z0-9]{6,12}-(.+)$/.exec(filename);
@@ -254,7 +298,7 @@ function classifyFileKind(ext) {
  * @param {string} params.brainBaseDir  path ke antigravity-cli/brain
  * @param {(chatId:string, reqPath:string)=>string|null} params.resolveChatFile
  */
-export function scanLibrary({ scope, chats, agy, brainBaseDir, resolveChatFile }) {
+export function scanLibrary({ scope, chats, agy, kiro, brainBaseDir, resolveChatFile }) {
   const seenRealPaths = new Set();
   const seenContentHashes = new Map(); // contentHash -> item
   const seenLinks = new Map();         // normUrl -> linkItem
@@ -281,10 +325,16 @@ export function scanLibrary({ scope, chats, agy, brainBaseDir, resolveChatFile }
       let linkList = Array.isArray(chat.links) ? chat.links : null;
 
       // Fallback dari transcript server (mis. mode Admin atau chat belum di-hydrate di memori klien)
-      if ((!refs || !linkList) && state?.conversation_id) {
-        const ex = getTranscriptExtracts(brainBaseDir, state.conversation_id);
-        if (!refs) refs = ex.assistantRefs;
-        if (!linkList) linkList = ex.assistantLinks;
+      if (!refs || !linkList) {
+        if (state?.provider === 'kiro' && state?.kiro_session_id) {
+          const ex = getKiroTranscriptExtracts(kiro, state.kiro_session_id);
+          if (!refs) refs = ex.assistantRefs;
+          if (!linkList) linkList = ex.assistantLinks;
+        } else if (state?.conversation_id) {
+          const ex = getTranscriptExtracts(brainBaseDir, state.conversation_id);
+          if (!refs) refs = ex.assistantRefs;
+          if (!linkList) linkList = ex.assistantLinks;
+        }
       }
 
       const projectDir = path.join(sessionRoot, 'project');
@@ -420,8 +470,12 @@ export function scanLibrary({ scope, chats, agy, brainBaseDir, resolveChatFile }
 
       // 2. Semua tautan yang pernah dikirim user di chat ini
       let linkList = Array.isArray(chat.links) ? chat.links : null;
-      if (!linkList && state?.conversation_id) {
-        linkList = getTranscriptExtracts(brainBaseDir, state.conversation_id).userLinks;
+      if (!linkList) {
+        if (state?.provider === 'kiro' && state?.kiro_session_id) {
+          linkList = getKiroTranscriptExtracts(kiro, state.kiro_session_id).userLinks;
+        } else if (state?.conversation_id) {
+          linkList = getTranscriptExtracts(brainBaseDir, state.conversation_id).userLinks;
+        }
       }
 
       for (const lnk of (linkList || [])) {

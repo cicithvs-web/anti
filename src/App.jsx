@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { MessageCircleQuestion, Loader } from 'lucide-react';
 import './App.css';
 import Header from './components/Header';
@@ -21,9 +21,11 @@ import { useChats, newId } from './hooks/useChats';
 import {
   apiStatus, authCheck, AUTH_EVENT, startChatStream, resumeChatStream, formatDone,
   stopChat as apiStopChat, answerQuestion as apiAnswerQuestion, deleteChatOnServer, cachedModels, loadModels,
-  getAdminChats, getAdminChat, updateAdminChat, sleepAdminChat,
+  getAdminChats, getAdminChat, updateAdminChat, sleepAdminChat, updateModelLocks, adminLogin,
 } from './services/ai';
-import { MODELS, DEFAULT_MODEL, DEFAULT_UPLOAD_LIMITS } from './data/models';
+import {
+  MODELS, KIRO_MODELS, DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_KIRO_MODEL, DEFAULT_UPLOAD_LIMITS,
+} from './data/models';
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   const t = setTimeout(resolve, ms);
@@ -38,10 +40,14 @@ export default function App() {
   const [libRefreshTick, setLibRefreshTick] = useState(0);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sheet, setSheet] = useState(null); // 'attach' | 'model' | null
-  // model default untuk chat BARU (= model terakhir yang dipilih)
+  // provider & model default untuk chat BARU (= pilihan terakhir saat mulai obrolan baru)
+  const [provider, setProvider] = useState(() => (localStorage.getItem('provider') === 'kiro' ? 'kiro' : DEFAULT_PROVIDER));
   const [model, setModel] = useState(() => localStorage.getItem('model') || DEFAULT_MODEL);
-  const [models, setModels] = useState(() => cachedModels()?.list || MODELS);
+  const [kiroModel, setKiroModel] = useState(() => localStorage.getItem('kiro_model') || DEFAULT_KIRO_MODEL);
+  const [models, setModels] = useState(() => cachedModels('agy')?.list || MODELS);
+  const [kiroModels, setKiroModels] = useState(() => cachedModels('kiro')?.list || KIRO_MODELS);
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const [kiroModelsRefreshing, setKiroModelsRefreshing] = useState(false);
   const [attachments, setAttachments] = useState([]);
   const [attachError, setAttachError] = useState('');
   // Foto yang sedang dibuka di editor: { item, index } — index null = foto baru, angka = lampiran yang diedit ulang
@@ -199,11 +205,11 @@ export default function App() {
     localStorage.setItem('font', font);
   }, [font]);
 
-  // status backend/akun agy
+  // status backend/akun agy & kiro + daftar kunci model terbaru
   useEffect(() => {
     if (authed) apiStatus().then(setAccount).catch(() => {});
     else setAccount(null);
-  }, [accountOpen, authed]);
+  }, [accountOpen, authed, sheet]);
 
   const refreshAdminChats = useCallback(async ({ silent = false } = {}) => {
     if (!isAdminViewRef.current) return;
@@ -289,38 +295,133 @@ export default function App() {
     return () => clearInterval(t);
   }, [authed, isAdminView, drawerOpen, refreshAdminChats]);
 
-  // daftar model: dari cache sessionStorage (TTL 10 menit), diambil ulang kalau kadaluarsa / akun berganti / klik refresh
-  const refreshModels = useCallback((force = false) => {
+  // daftar model per provider: dari cache sessionStorage (TTL 10 menit), diambil ulang kalau kadaluarsa / akun berganti / klik refresh
+  const refreshModels = useCallback((prov = 'agy', force = false) => {
+    const target = prov === 'kiro' ? 'kiro' : 'agy';
+    if (target === 'kiro') {
+      if (force) setKiroModelsRefreshing(true);
+      return loadModels({ provider: 'kiro', email: account?.kiro?.email ?? undefined, force })
+        .then((list) => {
+          if (list?.length) {
+            setKiroModels(list);
+            if (account?.kiro?.loggedIn) {
+              setKiroModel((cur) => (list.some((m) => m.id === cur) ? cur : list[0].id));
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => { if (force) setKiroModelsRefreshing(false); });
+    }
     if (force) setModelsRefreshing(true);
-    return loadModels({ email: account?.email ?? undefined, force })
-      .then(list => {
+    return loadModels({ provider: 'agy', email: account?.email ?? undefined, force })
+      .then((list) => {
         if (list?.length) {
           setModels(list);
           if (account?.loggedIn) {
-            setModel(cur => (list.some(m => m.id === cur) ? cur : list[0].id));
+            setModel((cur) => (list.some((m) => m.id === cur) ? cur : list[0].id));
           }
         }
       })
       .catch(() => {})
       .finally(() => { if (force) setModelsRefreshing(false); });
-  }, [account?.email, account?.loggedIn]);
-  useEffect(() => { if (authed) refreshModels(); }, [authed, refreshModels]);
+  }, [account?.email, account?.loggedIn, account?.kiro?.email, account?.kiro?.loggedIn]);
+
+  useEffect(() => {
+    if (authed) {
+      refreshModels('agy', false);
+      refreshModels('kiro', false);
+    }
+  }, [authed, refreshModels]);
+
+  const canManageModels = !!account && (!account.adminEnabled || !!account.isAdmin);
+  const hasServerLocks = Array.isArray(account?.lockedModels);
+  const lockedSet = useMemo(() => new Set(account?.lockedModels || []), [account?.lockedModels]);
+
+  const decoratedModels = useMemo(
+    () => models.map((m) => ({ ...m, locked: hasServerLocks ? lockedSet.has(`agy:${m.id}`) : !!m.locked })),
+    [models, hasServerLocks, lockedSet],
+  );
+  const decoratedKiroModels = useMemo(
+    () => kiroModels.map((m) => ({ ...m, locked: hasServerLocks ? lockedSet.has(`kiro:${m.id}`) : !!m.locked })),
+    [kiroModels, hasServerLocks, lockedSet],
+  );
 
   const active = visibleChats.find(c => c.id === activeId);
-  const chatModel = active?.model || model; // model per chat
-  const modelName = models.find(m => m.id === chatModel)?.name
-    || MODELS.find(m => m.id === chatModel)?.name || chatModel;
-  useEffect(() => { localStorage.setItem('model', model); }, [model]);
+  const isChatLocked = !!(active && ((active.messages?.length || 0) > 0 || active.serverChat));
+  const chatProvider = active ? (active.provider || 'agy') : provider;
+  const chatModel = active?.model || (chatProvider === 'kiro' ? kiroModel : model);
+  const activeModelList = chatProvider === 'kiro' ? decoratedKiroModels : decoratedModels;
+  const rawModelName = activeModelList.find(m => m.id === chatModel)?.name
+    || (chatProvider === 'kiro' ? KIRO_MODELS : MODELS).find(m => m.id === chatModel)?.name
+    || chatModel;
+  const modelName = chatProvider === 'kiro' && chatModel === 'auto' ? 'Kiro · Auto' : rawModelName;
 
-  const changeModel = (id) => {
-    setModel(id);
+  // Jika user biasa sedang memilih model yang dikunci oleh Admin, otomatis geser ke model pertama yang terbuka
+  useEffect(() => {
+    if (!account || canManageModels) return;
+    const curAgyLocked = decoratedModels.find((m) => m.id === model)?.locked;
+    if (curAgyLocked) {
+      const openAgy = decoratedModels.find((m) => !m.locked);
+      if (openAgy && openAgy.id !== model) setModel(openAgy.id);
+    }
+    const curKiroLocked = decoratedKiroModels.find((m) => m.id === kiroModel)?.locked;
+    if (curKiroLocked) {
+      const openKiro = decoratedKiroModels.find((m) => !m.locked);
+      if (openKiro && openKiro.id !== kiroModel) setKiroModel(openKiro.id);
+    }
+    if (active?.model) {
+      const list = (active.provider || 'agy') === 'kiro' ? decoratedKiroModels : decoratedModels;
+      if (list.find((m) => m.id === active.model)?.locked) {
+        const fallback = list.find((m) => !m.locked);
+        if (fallback && fallback.id !== active.model) {
+          setChatModel(active.id, fallback.id);
+        }
+      }
+    }
+  }, [account, canManageModels, decoratedModels, decoratedKiroModels, model, kiroModel, active, setChatModel]);
+
+  useEffect(() => { localStorage.setItem('provider', provider); }, [provider]);
+  useEffect(() => { localStorage.setItem('model', model); }, [model]);
+  useEffect(() => { localStorage.setItem('kiro_model', kiroModel); }, [kiroModel]);
+
+  const handleModelLockAction = async ({ provider: prov, action, modelId, allModelIds }) => {
+    const r = await updateModelLocks({ provider: prov, action, modelId, allModelIds });
+    if (r?.ok && Array.isArray(r.lockedModels)) {
+      setAccount((prev) => (prev ? { ...prev, lockedModels: r.lockedModels } : prev));
+    }
+    return r;
+  };
+
+  const handleUnlockAdminFromModels = async (key) => {
+    const r = await adminLogin(key);
+    if (r?.ok) {
+      const fresh = await apiStatus().catch(() => null);
+      if (fresh) setAccount(fresh);
+    }
+    return r;
+  };
+
+  const changeModel = (id, selectedProvider = chatProvider) => {
+    const nextProv = selectedProvider === 'kiro' ? 'kiro' : 'agy';
+    if (!isChatLocked) setProvider(nextProv);
+    if (nextProv === 'kiro') setKiroModel(id);
+    else setModel(id);
+
     if (!active) return;
     if (isAdminView) {
       updateAdminChatState(active.id, c => ({ ...c, model: id }));
       updateAdminChat(active.id, { model: id }).catch(() => {});
     } else {
-      setChatModel(active.id, id);
+      setChatModel(active.id, id, isChatLocked ? undefined : nextProv);
     }
+  };
+
+  const switchProviderOnNewChat = (nextProv) => {
+    const cleanProv = nextProv === 'kiro' ? 'kiro' : 'agy';
+    setProvider(cleanProv);
+    setActiveSection('chat');
+    setActiveId(null);
+    setDrawerOpen(false);
   };
 
   // ---- stop: hentikan job di server + putus stream di browser ----
@@ -614,7 +715,8 @@ export default function App() {
     setAttachments([]);
     setAttachError('');
     const userMsg = { role: 'user', content: text, attachments: files.map(f => ({ name: f.name, type: f.type, size: f.size ?? f.file?.size })) };
-    const useModel = active?.model || model;
+    const useProvider = chatProvider;
+    const useModel = chatModel;
     const isServer = isAdminView;
 
     let id = activeId;
@@ -624,11 +726,11 @@ export default function App() {
       if (isServer) {
         id = newId();
         setAdminChats(cs => [{
-          id, title: chatTitle, pinned: false, model: useModel, messages: [], updatedAt: Date.now(),
+          id, title: chatTitle, pinned: false, provider: useProvider, model: useModel, messages: [], updatedAt: Date.now(),
           serverChat: true, loaded: true, jobStatus: 'running', jobDetail: 'Menyiapkan…', jobStartedAt: Date.now(),
         }, ...cs]);
       } else {
-        id = createChat(text || files[0]?.name || 'Chat baru', useModel);
+        id = createChat(text || files[0]?.name || 'Chat baru', useModel, useProvider);
       }
       setActiveId(id);
     } else if (isServer) {
@@ -637,7 +739,7 @@ export default function App() {
     storeAddMessage(id, userMsg, isServer);
     // placeholder jawaban AI: diisi bertahap oleh stream (langkah proses + teks)
     storeAddMessage(id, { role: 'assistant', content: '', steps: [], streaming: true, status: 'Menyiapkan…', startedAt: Date.now() }, isServer);
-    await followJob(id, (signal, onEvent) => startChatStream({ chatId: id, model: useModel, text, files, signal }, onEvent), { isServer, title: chatTitle });
+    await followJob(id, (signal, onEvent) => startChatStream({ chatId: id, provider: useProvider, model: useModel, text, files, signal }, onEvent), { isServer, title: chatTitle });
   }
 
   const handleTogglePin = (id) => {
@@ -850,7 +952,7 @@ export default function App() {
         onStopChat={stopChat}
         onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
         onOpenAccount={() => { setDrawerOpen(false); setAccountOpen(true); }}
-        loggedIn={account?.loggedIn}
+        loggedIn={!!(account?.loggedIn || account?.kiro?.loggedIn)}
       />
 
       <AttachSheet open={sheet === 'attach'} onClose={() => setSheet(null)}
@@ -869,12 +971,19 @@ export default function App() {
       <ModelSheet
         open={sheet === 'model'}
         onClose={() => setSheet(null)}
+        provider={chatProvider}
+        lockedProvider={isChatLocked ? chatProvider : null}
         model={chatModel}
-        list={models}
-        refreshing={modelsRefreshing}
-        onOpen={() => refreshModels(false)}
-        onRefresh={() => refreshModels(true)}
+        listsByProvider={{ agy: decoratedModels, kiro: decoratedKiroModels }}
+        refreshingByProvider={{ agy: modelsRefreshing, kiro: kiroModelsRefreshing }}
+        isAdmin={canManageModels}
+        adminEnabled={!!account?.adminEnabled}
+        onOpenProvider={(prov) => refreshModels(prov, false)}
+        onRefreshProvider={(prov) => refreshModels(prov, true)}
         onChangeModel={changeModel}
+        onSwitchProviderNewChat={switchProviderOnNewChat}
+        onLockAction={handleModelLockAction}
+        onUnlockAdmin={handleUnlockAdminFromModels}
       />
 
       <QuestionSheet
@@ -890,6 +999,8 @@ export default function App() {
         theme={theme} onChangeTheme={setTheme}
         font={font} onChangeFont={setFont}
         accountEmail={account?.email}
+        kiroEmail={account?.kiro?.email}
+        defaultProvider={chatProvider}
       />
 
       <AccountSheet open={accountOpen} onClose={() => setAccountOpen(false)} onChanged={setAccount} />

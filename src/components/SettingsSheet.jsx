@@ -1,6 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Moon, Type, Gauge, ChevronRight, X, Sun, Monitor, Clock, CalendarDays, RefreshCw, Smartphone, Bell, BellOff } from 'lucide-react';
+import {
+  Moon, Type, Gauge, ChevronRight, X, Sun, Monitor, Clock,
+  CalendarDays, RefreshCw, Smartphone, Bell, BellOff, Sparkles, Coins,
+} from 'lucide-react';
 import { cachedQuota, isQuotaPending, loadQuota } from '../services/ai';
+import { PROVIDERS } from '../data/models';
 
 const THEMES = [
   { id: 'light', label: 'Terang', icon: Sun },
@@ -43,6 +47,21 @@ function fmtReset(iso) {
   return d ? `${d} hari ${h} jam` : h ? `${h} jam ${m} menit` : `${m} menit`;
 }
 
+function fmtKiroReset(dateStr) {
+  if (!dateStr) return '-';
+  const dt = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? `${dateStr}T00:00:00Z` : dateStr);
+  if (Number.isNaN(dt.getTime())) return dateStr;
+  const tgl = dt.toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  const sisa = fmtReset(dt.toISOString());
+  return sisa === 'segera' ? tgl : `${tgl} (${sisa})`;
+}
+
+function fmtCredits(n) {
+  const v = Number(n) || 0;
+  if (Number.isInteger(v)) return v.toLocaleString('id-ID');
+  return v.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
 function fmtUpdatedAgo(at, now) {
   if (!at) return '';
   const sec = Math.max(0, Math.floor((now - at) / 1000));
@@ -75,68 +94,108 @@ function QuotaSkeleton() {
   );
 }
 
-function LimitPanel({ onBack, accountEmail }) {
-  const initial = cachedQuota(accountEmail);
-  const [groups, setGroups] = useState(() => initial?.groups || null);
-  const [updatedAt, setUpdatedAt] = useState(() => initial?.at || null);
-  const [refreshing, setRefreshing] = useState(() => !initial || isQuotaPending() || Date.now() - (initial.at || 0) > FRESH_PREFETCH_MS);
-  const [err, setErr] = useState('');
+function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }) {
+  const [tab, setTab] = useState(() => (initialProvider === 'kiro' ? 'kiro' : 'agy'));
+  const activeEmail = tab === 'kiro' ? kiroEmail : accountEmail;
+
+  const [agyData, setAgyData] = useState(() => {
+    const c = cachedQuota(accountEmail, 'agy');
+    return { groups: c?.groups || null, at: c?.at || null };
+  });
+  const [kiroData, setKiroData] = useState(() => {
+    const c = cachedQuota(kiroEmail, 'kiro');
+    return { usage: c?.usage || null, at: c?.at || null };
+  });
+  const [refreshingMap, setRefreshingMap] = useState({ agy: false, kiro: false });
+  const [errMap, setErrMap] = useState({ agy: '', kiro: '' });
   const [now, setNow] = useState(() => Date.now());
   const aliveRef = useRef(true);
+
   useEffect(() => {
     aliveRef.current = true;
     return () => { aliveRef.current = false; };
   }, []);
 
-  const fetchQuota = useCallback((force = true) => {
-    setRefreshing(true);
-    setErr('');
-    loadQuota({ email: accountEmail, refresh: force })
+  const fetchProviderQuota = useCallback((prov, force = true) => {
+    const targetEmail = prov === 'kiro' ? kiroEmail : accountEmail;
+    setRefreshingMap((prev) => ({ ...prev, [prov]: true }));
+    setErrMap((prev) => ({ ...prev, [prov]: '' }));
+
+    loadQuota({ provider: prov, email: targetEmail, refresh: force })
       .then((r) => {
         if (!aliveRef.current) return;
         if (r.needLogin) {
-          setGroups(null);
-          setUpdatedAt(null);
-          setErr('Login dulu lewat menu Akun untuk melihat limit asli.');
+          if (prov === 'kiro') setKiroData({ usage: null, at: null });
+          else setAgyData({ groups: null, at: null });
+          setErrMap((prev) => ({
+            ...prev,
+            [prov]: prov === 'kiro'
+              ? 'Login Kiro dulu lewat menu Akun untuk melihat sisa Credit.'
+              : 'Login Antigravity dulu lewat menu Akun untuk melihat limit asli.',
+          }));
         } else if (!r.ok) {
-          setErr('Gagal mengambil kuota terbaru.');
+          setErrMap((prev) => ({ ...prev, [prov]: r.error || 'Gagal mengambil kuota terbaru.' }));
+        } else if (prov === 'kiro') {
+          setKiroData({ usage: r.usage || null, at: r.at || Date.now() });
+          setNow(Date.now());
         } else {
-          setGroups(r.groups || []);
-          setUpdatedAt(r.at || Date.now());
+          setAgyData({ groups: r.groups || [], at: r.at || Date.now() });
           setNow(Date.now());
         }
       })
-      .catch(() => { if (aliveRef.current) setErr('Gagal mengambil kuota terbaru.'); })
-      .finally(() => { if (aliveRef.current) setRefreshing(false); });
-  }, [accountEmail]);
+      .catch(() => {
+        if (aliveRef.current) {
+          setErrMap((prev) => ({ ...prev, [prov]: 'Gagal mengambil kuota terbaru.' }));
+        }
+      })
+      .finally(() => {
+        if (aliveRef.current) {
+          setRefreshingMap((prev) => ({ ...prev, [prov]: false }));
+        }
+      });
+  }, [accountEmail, kiroEmail]);
 
   useEffect(() => {
-    const c = cachedQuota(accountEmail);
-    if (c) { setGroups(c.groups); setUpdatedAt(c.at); }
-    else { setGroups(null); setUpdatedAt(null); }
+    const c = cachedQuota(activeEmail, tab);
+    if (tab === 'kiro') {
+      if (c) setKiroData({ usage: c.usage, at: c.at });
+      else setKiroData({ usage: null, at: null });
+    } else if (c) {
+      setAgyData({ groups: c.groups, at: c.at });
+    } else {
+      setAgyData({ groups: null, at: null });
+    }
 
-    // Jika prefetch dari saat membuka Pengaturan baru selesai (< 10 dtk) & tidak sedang berjalan, langsung pakai.
-    // Selain itu, langsung ambil kuota realtime di belakang layar.
-    const recentlyFetched = c?.at && Date.now() - c.at <= FRESH_PREFETCH_MS && !isQuotaPending();
+    const recentlyFetched = c?.at && Date.now() - c.at <= FRESH_PREFETCH_MS && !isQuotaPending(tab);
     if (recentlyFetched) {
-      setRefreshing(false);
-      setErr('');
+      setRefreshingMap((prev) => ({ ...prev, [tab]: false }));
+      setErrMap((prev) => ({ ...prev, [tab]: '' }));
       return;
     }
-    fetchQuota(true);
-  }, [accountEmail, fetchQuota]);
+    fetchProviderQuota(tab, true);
+  }, [tab, activeEmail, fetchProviderQuota]);
 
-  // Perbarui label "X dtk/mnt lalu" secara berkala selama panel terbuka
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 15_000);
     return () => clearInterval(t);
   }, []);
 
+  const tabIndex = Math.max(0, PROVIDERS.findIndex((p) => p.id === tab));
+  const refreshing = !!refreshingMap[tab];
+  const err = errMap[tab] || '';
+  const hasPayload = tab === 'kiro' ? !!kiroData.usage : !!agyData.groups;
+  const updatedAt = tab === 'kiro' ? kiroData.at : agyData.at;
+
   const statusText = refreshing
-    ? (groups ? 'Memperbarui kuota terbaru…' : 'Mengambil kuota…')
-    : err && groups
+    ? (hasPayload ? 'Memperbarui kuota terbaru…' : 'Mengambil kuota…')
+    : err && hasPayload
       ? `${err} · ${fmtUpdatedAgo(updatedAt, now)}`
       : fmtUpdatedAgo(updatedAt, now);
+
+  const kiroUsage = kiroData.usage;
+  const kiroBreakdowns = kiroUsage?.usageBreakdowns || [];
+  const kiroBonus = kiroUsage?.bonusCredits || [];
+  const kiroAddOns = (kiroUsage?.addOnCredits || []).filter((a) => a.isActive);
 
   return (
     <div className="settings-page">
@@ -147,7 +206,7 @@ function LimitPanel({ onBack, accountEmail }) {
         <span className="settings-page-title">Limit</span>
         <button
           className="settings-refresh"
-          onClick={() => fetchQuota(true)}
+          onClick={() => fetchProviderQuota(tab, true)}
           type="button"
           disabled={refreshing}
           aria-label="Perbarui kuota"
@@ -157,21 +216,52 @@ function LimitPanel({ onBack, accountEmail }) {
         </button>
       </div>
 
+      {/* Tab kapsul pemilih provider Limit */}
+      <div className="limit-prov-wrap">
+        <div
+          className="lib-tabs-pill"
+          role="tablist"
+          aria-label="Provider Limit"
+          style={{ gridTemplateColumns: `repeat(${PROVIDERS.length}, 1fr)` }}
+        >
+          <span
+            className="lib-tab-slider"
+            style={{
+              width: `calc((100% - 8px) / ${PROVIDERS.length})`,
+              transform: `translateX(${tabIndex * 100}%)`,
+            }}
+            aria-hidden="true"
+          />
+          {PROVIDERS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === p.id}
+              className={'lib-tab-btn' + (tab === p.id ? ' active' : '')}
+              onClick={() => setTab(p.id)}
+            >
+              <span>{p.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
       {statusText && (
         <div className={'limit-status' + (refreshing ? ' shimmer' : '')}>{statusText}</div>
       )}
 
-      {err && !groups && (
+      {err && !hasPayload && (
         <div className="limit-empty">{err}</div>
       )}
 
-      {!groups && refreshing && <QuotaSkeleton />}
+      {!hasPayload && refreshing && <QuotaSkeleton />}
 
-      {groups && groups.length === 0 && !refreshing && !err && (
-        <div className="limit-empty">Data kuota tidak tersedia.</div>
+      {tab === 'agy' && agyData.groups && agyData.groups.length === 0 && !refreshing && !err && (
+        <div className="limit-empty">Data kuota Antigravity tidak tersedia.</div>
       )}
 
-      {(groups || []).map((g) => (
+      {tab === 'agy' && (agyData.groups || []).map((g) => (
         <section key={g.name} className="limit-group">
           <div className="limit-group-name">
             {g.name === 'Gemini Models' ? 'Gemini' : g.name === 'Claude and GPT models' ? 'Claude & GPT' : g.name}
@@ -193,6 +283,92 @@ function LimitPanel({ onBack, accountEmail }) {
           })}
         </section>
       ))}
+
+      {tab === 'kiro' && kiroUsage && (
+        <>
+          <section className="limit-group">
+            <div className="limit-group-head">
+              <span className="limit-group-name">
+                {kiroUsage.planName && kiroUsage.planName !== 'Unknown' ? kiroUsage.planName : 'Kiro Plan'}
+              </span>
+              {kiroEmail && <span className="limit-plan-email">{kiroEmail}</span>}
+            </div>
+            {kiroBreakdowns.length === 0 ? (
+              <div className="limit-row">
+                <span className="limit-desc">Tidak ada rincian kuota pada paket ini.</span>
+              </div>
+            ) : kiroBreakdowns.map((b, idx) => {
+              const used = Math.max(0, Number(b.used) || 0);
+              const limit = Math.max(0, Number(b.limit) || 0);
+              const hasLimit = !!b.hasLimit && limit > 0;
+              const remaining = hasLimit ? Math.max(0, limit - used) : 0;
+              const remainPct = hasLimit ? Math.max(0, Math.min(100, ((limit - used) / limit) * 100)) : 100;
+              const barPct = Math.round(remainPct * 10) / 10;
+              return (
+                <div key={b.resourceType || idx} className="limit-row">
+                  <span className="limit-icon"><Coins size={18} /></span>
+                  <span className="limit-body" style={{ flex: 1 }}>
+                    <span className="limit-label">
+                      {hasLimit
+                        ? `${b.displayName || 'Credits'} · sisa ${fmtCredits(remaining)} / ${fmtCredits(limit)} (${Math.round(remainPct)}%)`
+                        : `${b.displayName || 'Credits'} · terpakai ${fmtCredits(used)}`}
+                    </span>
+                    {hasLimit && (
+                      <span style={{ display: 'block', height: 6, borderRadius: 3, background: 'var(--border)', margin: '6px 0', overflow: 'hidden' }}>
+                        <span style={{
+                          display: 'block',
+                          height: '100%',
+                          width: `${barPct}%`,
+                          borderRadius: 3,
+                          background: remainPct > 50 ? '#22c55e' : remainPct > 20 ? '#f59e0b' : '#ef4444',
+                          transition: 'width .6s ease',
+                        }} />
+                      </span>
+                    )}
+                    <span className="limit-desc">
+                      Terpakai {fmtCredits(used)} Credit · Reset {fmtKiroReset(kiroUsage.billingCycleReset)}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+          </section>
+
+          {(kiroBonus.length > 0 || kiroAddOns.length > 0) && (
+            <section className="limit-group">
+              <div className="limit-group-name">Credit Tambahan & Bonus</div>
+              {kiroBonus.map((bc, i) => {
+                const used = Math.max(0, Number(bc.used) || 0);
+                const total = Math.max(0, Number(bc.total || bc.limit) || 0);
+                const rem = Math.max(0, total - used);
+                return (
+                  <div key={`bonus-${i}`} className="limit-row">
+                    <span className="limit-icon"><Sparkles size={18} /></span>
+                    <span className="limit-body" style={{ flex: 1 }}>
+                      <span className="limit-label">Bonus · sisa {fmtCredits(rem)} / {fmtCredits(total)}</span>
+                      {bc.expiresAt && <span className="limit-desc">Berlaku hingga {fmtKiroReset(bc.expiresAt)}</span>}
+                    </span>
+                  </div>
+                );
+              })}
+              {kiroAddOns.map((ac, i) => {
+                const used = Math.max(0, Number(ac.used) || 0);
+                const total = Math.max(0, Number(ac.total) || 0);
+                const rem = Math.max(0, total - used);
+                return (
+                  <div key={`addon-${i}`} className="limit-row">
+                    <span className="limit-icon"><Sparkles size={18} /></span>
+                    <span className="limit-body" style={{ flex: 1 }}>
+                      <span className="limit-label">Add-on · sisa {fmtCredits(rem)} / {fmtCredits(total)}</span>
+                      {ac.expiresAt && <span className="limit-desc">Berlaku hingga {fmtKiroReset(ac.expiresAt)}</span>}
+                    </span>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+        </>
+      )}
     </div>
   );
 }
@@ -207,7 +383,17 @@ function readNativeNotifState() {
   }
 }
 
-export default function SettingsSheet({ open, onClose, theme, onChangeTheme, font, onChangeFont, accountEmail }) {
+export default function SettingsSheet({
+  open,
+  onClose,
+  theme,
+  onChangeTheme,
+  font,
+  onChangeFont,
+  accountEmail,
+  kiroEmail,
+  defaultProvider = 'agy',
+}) {
   const [page, setPage] = useState('main'); // 'main' | 'font' | 'limit'
   const [mounted, setMounted] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -235,16 +421,23 @@ export default function SettingsSheet({ open, onClose, theme, onChangeTheme, fon
     } catch {}
   };
 
-  // Prefetch kuota realtime di belakang layar saat sheet Pengaturan dibuka
+  // Prefetch kuota Antigravity & Kiro di belakang layar saat sheet Pengaturan dibuka
   useEffect(() => {
-    if (!open || !accountEmail) return;
-    const c = cachedQuota(accountEmail);
-    if (!c?.at || Date.now() - c.at > FRESH_PREFETCH_MS) {
-      loadQuota({ email: accountEmail, refresh: true }).catch(() => {});
+    if (!open) return;
+    if (accountEmail) {
+      const c = cachedQuota(accountEmail, 'agy');
+      if (!c?.at || Date.now() - c.at > FRESH_PREFETCH_MS) {
+        loadQuota({ provider: 'agy', email: accountEmail, refresh: true }).catch(() => {});
+      }
     }
-  }, [open, accountEmail]);
+    if (kiroEmail) {
+      const ck = cachedQuota(kiroEmail, 'kiro');
+      if (!ck?.at || Date.now() - ck.at > FRESH_PREFETCH_MS) {
+        loadQuota({ provider: 'kiro', email: kiroEmail, refresh: true }).catch(() => {});
+      }
+    }
+  }, [open, accountEmail, kiroEmail]);
 
-  // Animasi smooth buka & tutup (sheet tetap ter-mount saat transisi keluar)
   useEffect(() => {
     if (open) {
       setMounted(true);
@@ -280,7 +473,7 @@ export default function SettingsSheet({ open, onClose, theme, onChangeTheme, fon
             </div>
 
             <Card icon={Type} title="Gaya font" subtitle={font} onClick={() => setPage('font')} />
-            <Card icon={Gauge} title="Limit" subtitle="Kuota pemakaian model" onClick={() => setPage('limit')} />
+            <Card icon={Gauge} title="Limit" subtitle="Kuota pemakaian Antigravity & Kiro" onClick={() => setPage('limit')} />
             {notifState?.supported && (() => {
               const active = !!notifState.enabled && !!notifState.granted && notifState.systemEnabled !== false;
               const denied = !!notifState.enabled && (!notifState.granted || notifState.systemEnabled === false);
@@ -331,7 +524,14 @@ export default function SettingsSheet({ open, onClose, theme, onChangeTheme, fon
           </div>
         )}
 
-        {page === 'limit' && <LimitPanel onBack={() => setPage('main')} accountEmail={accountEmail} />}
+        {page === 'limit' && (
+          <LimitPanel
+            onBack={() => setPage('main')}
+            accountEmail={accountEmail}
+            kiroEmail={kiroEmail}
+            initialProvider={defaultProvider}
+          />
+        )}
       </div>
     </>
   );

@@ -79,8 +79,16 @@ export function useChats() {
 
   const update = (id, fn) => setChats(cs => cs.map(c => (c.id === id ? fn(c) : c)));
 
-  const createChat = (firstMsg, model) => {
-    const chat = { id: newId(), title: firstMsg.slice(0, 40) || 'Chat baru', pinned: false, model: model || null, messages: [], updatedAt: Date.now() };
+  const createChat = (firstMsg, model, provider = 'agy') => {
+    const chat = {
+      id: newId(),
+      title: firstMsg.slice(0, 40) || 'Chat baru',
+      pinned: false,
+      provider: provider || 'agy',
+      model: model || null,
+      messages: [],
+      updatedAt: Date.now(),
+    };
     setChats(cs => [chat, ...cs]);
     return chat.id;
   };
@@ -105,7 +113,8 @@ export function useChats() {
     });
   const togglePin = (id) => update(id, c => ({ ...c, pinned: !c.pinned }));
   const renameChat = (id, title) => update(id, c => ({ ...c, title }));
-  const setChatModel = (id, model) => update(id, c => ({ ...c, model }));
+  const setChatModel = (id, model, provider) =>
+    update(id, c => ({ ...c, model, ...(provider ? { provider } : {}) }));
   const deleteChat = (id) => setChats(cs => cs.filter(c => c.id !== id));
 
   return { chats, createChat, addMessage, updateLastMessage, updateLastUserMessage, togglePin, renameChat, setChatModel, deleteChat };

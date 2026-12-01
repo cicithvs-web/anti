@@ -16,6 +16,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SANDBOX_IMAGE = process.env.AGY_SANDBOX_IMAGE || 'antigpt-sandbox:latest';
 export const SANDBOX_HOME = process.env.AGY_SANDBOX_HOME || '/home/AntiGPT';
 export const AGY_BIN_IN_SANDBOX = process.env.AGY_SANDBOX_BIN || '/root/.local/bin/agy';
+export const KIRO_BIN_HOST = process.env.KIRO_HOST_BIN || '/root/.local/bin/kiro-cli';
+export const KIRO_BIN_IN_SANDBOX = '/root/.local/bin/kiro-cli';
+export const KIRO_STATE_DIR = process.env.KIRO_STATE_DIR || '/root/.kiro';
+export const KIRO_DATA_DIR = process.env.KIRO_DATA_DIR || '/root/.local/share/kiro-cli';
 const MEMORY = process.env.AGY_SANDBOX_MEMORY || '2048m';
 const CPUS = process.env.AGY_SANDBOX_CPUS || '2.0';
 const PIDS = process.env.AGY_SANDBOX_PIDS || '512';
@@ -28,7 +32,8 @@ export const GEMINI_DATA_DIR = path.join(SANDBOX_DATA_BASE, 'gemini');
 // Folder paket & cache bersama lintas seluruh sandbox (/opt/shared):
 // install pip / npm -g / binary / deb cache di 1 obrolan -> semua obrolan otomatis kebagian.
 export const SHARED_PACKAGES_DIR = path.join(SANDBOX_DATA_BASE, 'shared');
-export const SANDBOX_SCHEMA_VERSION = '2';
+export const SANDBOX_IMAGE_VERSION = '2';
+export const SANDBOX_SCHEMA_VERSION = '3';
 
 function ensureSharedDirs() {
   for (const sub of ['.locks', 'bin', 'pyuser', 'npm', 'cache/pip', 'cache/npm', 'cache/uv', 'apt/deb-pool']) {
@@ -78,8 +83,8 @@ async function buildImageIfNeeded() {
       ['image', 'inspect', '-f', '{{index .Config.Labels "antigpt.image.v"}}', SANDBOX_IMAGE],
       quiet,
     );
-    if (stdout.trim() === SANDBOX_SCHEMA_VERSION) return SANDBOX_IMAGE;
-    console.log(`[Sandbox Auto-Build] Image '${SANDBOX_IMAGE}' masih skema lama, mem-build ulang ke v${SANDBOX_SCHEMA_VERSION}...`);
+    if (stdout.trim() === SANDBOX_IMAGE_VERSION) return SANDBOX_IMAGE;
+    console.log(`[Sandbox Auto-Build] Image '${SANDBOX_IMAGE}' masih skema lama, mem-build ulang ke v${SANDBOX_IMAGE_VERSION}...`);
     throw new Error('upgrade-schema');
   } catch {
     console.log(`[Sandbox Auto-Build] Image '${SANDBOX_IMAGE}' belum ada, membangun dari Dockerfile.sandbox...`);
@@ -184,6 +189,18 @@ async function ensureSandboxOnce(slug) {
   } catch {
     const image = await ensureSandboxImage();
     syncedAptMtime.delete(containerName);
+    try { fs.mkdirSync(KIRO_STATE_DIR, { recursive: true }); } catch {}
+    try { fs.mkdirSync(KIRO_DATA_DIR, { recursive: true }); } catch {}
+    const kiroMounts = [];
+    if (fs.existsSync(KIRO_BIN_HOST)) {
+      kiroMounts.push('-v', `${KIRO_BIN_HOST}:${KIRO_BIN_IN_SANDBOX}:ro`);
+    }
+    if (fs.existsSync(KIRO_STATE_DIR)) {
+      kiroMounts.push('-v', `${KIRO_STATE_DIR}:/root/.kiro`);
+    }
+    if (fs.existsSync(KIRO_DATA_DIR)) {
+      kiroMounts.push('-v', `${KIRO_DATA_DIR}:/root/.local/share/kiro-cli`);
+    }
     await execFileP('docker', ['run', '-d',
       '--init',
       '--name', containerName,
@@ -196,6 +213,7 @@ async function ensureSandboxOnce(slug) {
       '-v', `${hostWorkspace}:${SANDBOX_HOME}`,
       '-v', `${GEMINI_DATA_DIR}:/root/.gemini`,
       '-v', `${SHARED_PACKAGES_DIR}:/opt/shared`,
+      ...kiroMounts,
       '-w', SANDBOX_HOME,
       image, 'tail', '-f', '/dev/null',
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -294,6 +312,14 @@ export function killAgy(slug) {
   const child = spawn('docker', ['exec', containerName, 'bash', '-c',
     'pkill -x agy 2>/dev/null; pkill -f "antigravity" 2>/dev/null; true'], { stdio: ['ignore', 'ignore', 'ignore'] });
   child.on('error', (err) => console.warn(`[Sandbox] killAgy ${slug}:`, err.message));
+  child.unref();
+}
+
+export function killKiro(slug) {
+  const containerName = getSafeContainerName(slug);
+  const child = spawn('docker', ['exec', containerName, 'bash', '-c',
+    'pkill -x kiro-cli 2>/dev/null; pkill -f "kiro-cli" 2>/dev/null; true'], { stdio: ['ignore', 'ignore', 'ignore'] });
+  child.on('error', (err) => console.warn(`[Sandbox] killKiro ${slug}:`, err.message));
   child.unref();
 }
 

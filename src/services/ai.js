@@ -43,10 +43,10 @@ export async function adminLogin(token) {
 export const adminLogout = () => post('/api/admin/logout');
 
 export const apiStatus = () => jfetch('/api/status');
-export const getModels = ({ refresh = false } = {}) =>
-  jfetch('/api/models' + (refresh ? '?refresh=1' : ''));
-export const getQuota = ({ refresh = false } = {}) =>
-  jfetch('/api/quota' + (refresh ? '?refresh=1' : ''));
+export const getModels = ({ provider = 'agy', refresh = false } = {}) =>
+  jfetch(`/api/models?provider=${encodeURIComponent(provider)}${refresh ? '&refresh=1' : ''}`);
+export const getQuota = ({ provider = 'agy', refresh = false } = {}) =>
+  jfetch(`/api/quota?provider=${encodeURIComponent(provider)}${refresh ? '&refresh=1' : ''}`);
 export const chatFileUrl = (chatId, filename) => `${BASE}/api/chats/${encodeURIComponent(chatId)}/files/${encodeURIComponent(filename)}`;
 export const chatMediaUrl = (chatId, filename) => `${BASE}/api/chats/${encodeURIComponent(chatId)}/media/${encodeURIComponent(filename)}`;
 export const chatImageUrl = (chatId, filename) => `${BASE}/api/chats/${encodeURIComponent(chatId)}/images/${encodeURIComponent(filename)}`;
@@ -58,6 +58,11 @@ export const loginStatus = () => jfetch('/api/login/status');
 export const loginCode = (code) => post('/api/login/code', { code });
 export const loginCancel = () => post('/api/login/cancel');
 export const logout = () => post('/api/logout');
+
+export const kiroLoginStart = () => post('/api/kiro/login');
+export const kiroLoginStatus = () => jfetch('/api/kiro/login/status');
+export const kiroLoginCancel = () => post('/api/kiro/login/cancel');
+export const kiroLogout = () => post('/api/kiro/logout');
 export const resetChat = (chatId) => post('/api/chat/reset', { chatId });
 export const stopChat = (chatId) => post('/api/chat/stop', { chatId });
 export const answerQuestion = ({ chatId, questionId, answers, skip = false }) =>
@@ -71,74 +76,103 @@ export const getAdminChat = (chatId) => jfetch(`/api/admin/chats/${encodeURIComp
 export const updateAdminChat = (chatId, patch) =>
   jfetch(`/api/admin/chats/${encodeURIComponent(chatId)}`, { method: 'PATCH', body: JSON.stringify(patch || {}) });
 export const sleepAdminChat = (chatId) => post(`/api/admin/chats/${encodeURIComponent(chatId)}/sleep`);
+export const updateModelLocks = ({ provider = 'agy', action, modelId, allModelIds }) =>
+  post('/api/admin/models/locks', { provider, action, modelId, allModelIds });
 export const getLibraryItems = ({ scope, chats, allServer = false }) =>
   post('/api/library', { scope, chats, allServer });
 
-// ---------- daftar model (cache sessionStorage, 10 menit, per akun) ----------
-const MODELS_KEY = 'models_cache_v1';
+// ---------- daftar model (cache sessionStorage, 10 menit, per provider & akun) ----------
 const MODELS_TTL = 10 * 60 * 1000;
-export function cachedModels() {
-  try { return JSON.parse(sessionStorage.getItem(MODELS_KEY) || 'null'); } catch { return null; }
+const modelsKeyFor = (provider = 'agy') => (provider === 'kiro' ? 'models_cache_kiro_v1' : 'models_cache_v1');
+
+export function cachedModels(provider = 'agy') {
+  try { return JSON.parse(sessionStorage.getItem(modelsKeyFor(provider)) || 'null'); } catch { return null; }
 }
-let modelsPending = null;
-let modelsPendingForced = false;
-export async function loadModels({ email, force = false } = {}) {
-  const c = cachedModels();
+
+const modelsPendingMap = new Map(); // provider -> { promise, forced }
+
+export async function loadModels({ provider = 'agy', email, force = false } = {}) {
+  const prov = provider === 'kiro' ? 'kiro' : 'agy';
+  const c = cachedModels(prov);
   const fresh = c?.list?.length && Date.now() - c.at < MODELS_TTL && (email === undefined || c.email === email);
   if (fresh && !force) return c.list;
-  if (!modelsPending || (force && !modelsPendingForced)) {
-    modelsPendingForced = !!force;
-    const p = getModels({ refresh: !!force })
+
+  const curPending = modelsPendingMap.get(prov);
+  if (!curPending || (force && !curPending.forced)) {
+    const p = getModels({ provider: prov, refresh: !!force })
       .then((r) => {
-        const list = (r.models || []).map((m) => ({ id: m.id, name: m.name, desc: m.id }));
+        const list = (r.models || []).map((m) => ({
+          id: m.id,
+          name: m.name,
+          desc: m.desc || m.id,
+          locked: !!m.locked,
+          ...(m.badge ? { badge: m.badge } : {}),
+        }));
         if (list.length) {
-          try { sessionStorage.setItem(MODELS_KEY, JSON.stringify({ email: r.email ?? null, at: Date.now(), list })); } catch {}
+          try { sessionStorage.setItem(modelsKeyFor(prov), JSON.stringify({ email: r.email ?? null, at: Date.now(), list })); } catch {}
         }
         return list.length ? list : (c?.list || []);
       })
       .finally(() => {
-        if (modelsPending === p) { modelsPending = null; modelsPendingForced = false; }
+        if (modelsPendingMap.get(prov)?.promise === p) modelsPendingMap.delete(prov);
       });
-    modelsPending = p;
+    modelsPendingMap.set(prov, { promise: p, forced: !!force });
   }
-  return modelsPending;
+  return modelsPendingMap.get(prov).promise;
 }
 
-// ---------- kuota (cache sessionStorage hanya untuk tampilan awal sambil auto-refresh realtime) ----------
-const QUOTA_KEY = 'quota_cache_v1';
-export function cachedQuota(email) {
+// ---------- kuota (cache sessionStorage per provider untuk tampilan awal sambil auto-refresh realtime) ----------
+const quotaKeyFor = (provider = 'agy') => (provider === 'kiro' ? 'quota_cache_kiro_v1' : 'quota_cache_v1');
+
+export function cachedQuota(email, provider = 'agy') {
   try {
-    const c = JSON.parse(sessionStorage.getItem(QUOTA_KEY) || 'null');
-    if (!c || !Array.isArray(c.groups)) return null;
+    const prov = provider === 'kiro' ? 'kiro' : 'agy';
+    const c = JSON.parse(sessionStorage.getItem(quotaKeyFor(prov)) || 'null');
+    if (!c) return null;
+    if (prov === 'kiro') {
+      if (!c.usage || !Array.isArray(c.usage.usageBreakdowns)) return null;
+    } else if (!Array.isArray(c.groups)) {
+      return null;
+    }
     if (email !== undefined && c.email !== email) return null;
     return c;
   } catch { return null; }
 }
-let quotaPending = null;
-let quotaPendingEmail = undefined;
-export const isQuotaPending = () => !!quotaPending;
-export async function loadQuota({ email, refresh = true } = {}) {
-  if (!quotaPending || quotaPendingEmail !== email) {
-    quotaPendingEmail = email;
-    const p = getQuota({ refresh })
+
+const quotaPendingMap = new Map(); // provider -> { email, promise }
+export const isQuotaPending = (provider = 'agy') => quotaPendingMap.has(provider === 'kiro' ? 'kiro' : 'agy');
+
+export async function loadQuota({ provider = 'agy', email, refresh = true } = {}) {
+  const prov = provider === 'kiro' ? 'kiro' : 'agy';
+  const cur = quotaPendingMap.get(prov);
+  if (!cur || cur.email !== email) {
+    const p = getQuota({ provider: prov, refresh })
       .then((r) => {
         if (r.needLogin) {
-          try { sessionStorage.removeItem(QUOTA_KEY); } catch {}
+          try { sessionStorage.removeItem(quotaKeyFor(prov)); } catch {}
+          return r;
+        }
+        if (prov === 'kiro') {
+          if (r.ok && r.usage && Array.isArray(r.usage.usageBreakdowns)) {
+            const entry = { email: r.email ?? email ?? null, at: r.at || Date.now(), usage: r.usage };
+            try { sessionStorage.setItem(quotaKeyFor('kiro'), JSON.stringify(entry)); } catch {}
+            return { ...r, at: entry.at };
+          }
           return r;
         }
         if (r.ok && Array.isArray(r.groups)) {
           const entry = { email: r.email ?? email ?? null, at: r.at || Date.now(), groups: r.groups };
-          try { sessionStorage.setItem(QUOTA_KEY, JSON.stringify(entry)); } catch {}
+          try { sessionStorage.setItem(quotaKeyFor('agy'), JSON.stringify(entry)); } catch {}
           return { ...r, at: entry.at };
         }
         return r;
       })
       .finally(() => {
-        if (quotaPending === p) { quotaPending = null; quotaPendingEmail = undefined; }
+        if (quotaPendingMap.get(prov)?.promise === p) quotaPendingMap.delete(prov);
       });
-    quotaPending = p;
+    quotaPendingMap.set(prov, { email, promise: p });
   }
-  return quotaPending;
+  return quotaPendingMap.get(prov).promise;
 }
 
 // ---------- streaming chat (NDJSON) ----------
@@ -190,9 +224,10 @@ async function readNdjson(r, onEvent) {
 }
 
 // Mulai job baru di server
-export async function startChatStream({ chatId, model, text, files = [], signal }, onEvent) {
+export async function startChatStream({ chatId, provider = 'agy', model, text, files = [], signal }, onEvent) {
   const body = new FormData();
   body.append('chatId', chatId || 'default');
+  body.append('provider', provider || 'agy');
   body.append('model', model || '');
   body.append('text', text || '');
   files.forEach((item) => {
@@ -211,7 +246,12 @@ export async function resumeChatStream({ chatId, since = 0, signal }, onEvent) {
 
 // Ubah event `done` jadi teks jawaban final
 export function formatDone(done) {
-  if (done.needLogin && !done.ok) throw new Error('🔑 Belum login ke akun AI. Tap avatar di kiri bawah → Login dengan Google.');
+  if (done.needLogin && !done.ok) {
+    if (done.provider === 'kiro') {
+      throw new Error('🔑 Belum login ke akun Kiro CLI. Tap avatar di kiri bawah → Login dengan Builder ID.');
+    }
+    throw new Error('🔑 Belum login ke akun AI. Tap avatar di kiri bawah → Login dengan Google.');
+  }
   let out = done.answer || '(tidak ada jawaban)';
   if (!done.ok && done.answer && !done.timedOut) out = '❌ ' + out;
   if (done.limit) {

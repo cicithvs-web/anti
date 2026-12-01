@@ -1,6 +1,18 @@
-// Fallback sebelum login; daftar asli diambil dari `agy models` via /api/models
+// Daftar provider & fallback sebelum daftar asli diambil dari /api/models
+export const PROVIDERS = [
+  { id: 'agy', label: 'Antigravity' },
+  { id: 'kiro', label: 'Kiro' },
+];
+
+export const DEFAULT_PROVIDER = 'agy';
 export const DEFAULT_MODEL = 'gemini-3.8-flash-high';
+export const DEFAULT_KIRO_MODEL = 'auto';
 export const DEFAULT_UPLOAD_LIMITS = { files: 20, fileSizeMb: 100 };
+
 export const MODELS = [
-  { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)', desc: 'Default agybot' },
+  { id: 'gemini-3.8-flash-high', name: 'Gemini 3.8 Flash (High)', desc: 'Default Antigravity' },
+];
+
+export const KIRO_MODELS = [
+  { id: 'auto', name: 'Auto (Optimal)', badge: '1x Credit', desc: '1M ctx · Pilih model terbaik otomatis sesuai tugas' },
 ];

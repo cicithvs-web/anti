@@ -1,7 +1,7 @@
 import { X } from 'lucide-react';
 import RippleButton from './RippleButton.jsx';
 
-export default function BottomSheet({ open, title, onClose, headerAction, children }) {
+export default function BottomSheet({ open, title, onClose, headerAction, subHeader, children }) {
   return (
     <div className={'sheet-overlay' + (open ? ' open' : '')} onClick={onClose}>
       <div className={'sheet' + (open ? ' open' : '')} onClick={e => e.stopPropagation()}>
@@ -16,6 +16,7 @@ export default function BottomSheet({ open, title, onClose, headerAction, childr
               </RippleButton>
             </div>
           </div>
+          {subHeader}
         </div>
         <div className="sheet-body">
           {children}

@@ -303,7 +303,7 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
 /**
  * Ringkas 1 folder sesi di server/sessions/<slug>.
  */
-export function summarizeSession(slug, sessionRoot, brainDir) {
+export function summarizeSession(slug, sessionRoot, brainDir, opts = {}) {
   let state = {};
   let stateMtime = 0;
   const statePath = path.join(sessionRoot, 'state.json');
@@ -316,15 +316,21 @@ export function summarizeSession(slug, sessionRoot, brainDir) {
   let dirStat = null;
   try { dirStat = fs.statSync(sessionRoot); } catch {}
 
+  const provider = state.provider === 'kiro' ? 'kiro' : 'agy';
   const convId = state.conversation_id || null;
+  const kiroSessionId = state.kiro_session_id || null;
   let trMtime = 0;
-  const trFile = transcriptPath(brainDir, convId);
-  if (trFile) {
-    try { trMtime = fs.statSync(trFile).mtimeMs; } catch {}
+  if (provider === 'kiro' && kiroSessionId && typeof opts.kiroSessionMtimeMs === 'function') {
+    trMtime = opts.kiroSessionMtimeMs(kiroSessionId) || 0;
+  } else {
+    const trFile = transcriptPath(brainDir, convId);
+    if (trFile) {
+      try { trMtime = fs.statSync(trFile).mtimeMs; } catch {}
+    }
   }
 
   const title = (typeof state.title === 'string' && state.title.trim())
-    || extractFirstUserPrompt(brainDir, convId, sessionRoot)
+    || (provider === 'agy' ? extractFirstUserPrompt(brainDir, convId, sessionRoot) : null)
     || slug;
 
   const updatedAt = Math.max(
@@ -340,8 +346,10 @@ export function summarizeSession(slug, sessionRoot, brainDir) {
     id: slug,
     title: title.slice(0, 120),
     pinned: !!state.pinned,
+    provider,
     model: state.model || null,
     conversationId: convId,
+    kiroSessionId,
     updatedAt,
     createdAt,
     usage: state.last_usage || null,
