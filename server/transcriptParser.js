@@ -316,12 +316,15 @@ export function summarizeSession(slug, sessionRoot, brainDir, opts = {}) {
   let dirStat = null;
   try { dirStat = fs.statSync(sessionRoot); } catch {}
 
-  const provider = state.provider === 'kiro' ? 'kiro' : 'agy';
+  const provider = state.provider === 'kiro' ? 'kiro' : state.provider === 'api' ? 'api' : 'agy';
   const convId = state.conversation_id || null;
   const kiroSessionId = state.kiro_session_id || null;
+  const apiSessionId = state.api_session_id || null;
   let trMtime = 0;
   if (provider === 'kiro' && kiroSessionId && typeof opts.kiroSessionMtimeMs === 'function') {
     trMtime = opts.kiroSessionMtimeMs(kiroSessionId) || 0;
+  } else if (provider === 'api' && typeof opts.apiSessionMtimeMs === 'function') {
+    trMtime = opts.apiSessionMtimeMs(slug) || 0;
   } else {
     const trFile = transcriptPath(brainDir, convId);
     if (trFile) {
@@ -350,6 +353,7 @@ export function summarizeSession(slug, sessionRoot, brainDir, opts = {}) {
     model: state.model || null,
     conversationId: convId,
     kiroSessionId,
+    apiSessionId,
     updatedAt,
     createdAt,
     usage: state.last_usage || null,

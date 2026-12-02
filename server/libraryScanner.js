@@ -272,6 +272,25 @@ function getKiroTranscriptExtracts(kiro, kiroSessionId) {
   return val;
 }
 
+function getApiTranscriptExtracts(hermes, slug, sessionRoot) {
+  if (!hermes || typeof hermes.extractApiTranscriptTexts !== 'function' || !slug) {
+    return { assistantRefs: [], assistantLinks: [], userLinks: [] };
+  }
+  const { assistantTexts = [], userTexts = [] } = hermes.extractApiTranscriptTexts(slug, sessionRoot);
+  const assistantRefs = [];
+  const assistantLinks = [];
+  const userLinks = [];
+  for (const content of assistantTexts) {
+    const ex = extractAssistantCandidates(content);
+    assistantRefs.push(...ex.refs);
+    assistantLinks.push(...ex.links);
+  }
+  for (const content of userTexts) {
+    userLinks.push(...extractUserLinks(content));
+  }
+  return { assistantRefs, assistantLinks, userLinks };
+}
+
 function stripMulterUploadPrefix(filename) {
   // Format upload multer: <timestamp>-<8hex>-<safeName>
   const m = /^(\d{10,})-[a-zA-Z0-9]{6,12}-(.+)$/.exec(filename);
@@ -298,7 +317,7 @@ function classifyFileKind(ext) {
  * @param {string} params.brainBaseDir  path ke antigravity-cli/brain
  * @param {(chatId:string, reqPath:string)=>string|null} params.resolveChatFile
  */
-export function scanLibrary({ scope, chats, agy, kiro, brainBaseDir, resolveChatFile }) {
+export function scanLibrary({ scope, chats, agy, kiro, hermes, brainBaseDir, resolveChatFile }) {
   const seenRealPaths = new Set();
   const seenContentHashes = new Map(); // contentHash -> item
   const seenLinks = new Map();         // normUrl -> linkItem
@@ -328,6 +347,10 @@ export function scanLibrary({ scope, chats, agy, kiro, brainBaseDir, resolveChat
       if (!refs || !linkList) {
         if (state?.provider === 'kiro' && state?.kiro_session_id) {
           const ex = getKiroTranscriptExtracts(kiro, state.kiro_session_id);
+          if (!refs) refs = ex.assistantRefs;
+          if (!linkList) linkList = ex.assistantLinks;
+        } else if (state?.provider === 'api') {
+          const ex = getApiTranscriptExtracts(hermes, slug, sessionRoot);
           if (!refs) refs = ex.assistantRefs;
           if (!linkList) linkList = ex.assistantLinks;
         } else if (state?.conversation_id) {
@@ -473,6 +496,8 @@ export function scanLibrary({ scope, chats, agy, kiro, brainBaseDir, resolveChat
       if (!linkList) {
         if (state?.provider === 'kiro' && state?.kiro_session_id) {
           linkList = getKiroTranscriptExtracts(kiro, state.kiro_session_id).userLinks;
+        } else if (state?.provider === 'api') {
+          linkList = getApiTranscriptExtracts(hermes, slug, sessionRoot).userLinks;
         } else if (state?.conversation_id) {
           linkList = getTranscriptExtracts(brainBaseDir, state.conversation_id).userLinks;
         }

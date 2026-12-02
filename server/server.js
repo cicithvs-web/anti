@@ -12,6 +12,7 @@ try { process.loadEnvFile(path.join(__dirname, '../.env')); } catch {}
 
 const agy = await import('./agy.js');
 const kiro = await import('./kiro.js');
+const hermes = await import('./hermes/index.js');
 const modelLocks = await import('./modelLocks.js');
 const agySandbox = await import('./sandboxManager.js');
 const jobs = await import('./jobs.js');
@@ -460,10 +461,13 @@ function promptWithAttachments(text, files = []) {
   return `${instruction}\n\n[ATTACHMENTS]\nPengguna melampirkan file berikut. Baca atau lihat file tersebut sebelum menjawab, lalu gunakan isinya sebagai konteks utama:\n${attachmentText}`;
 }
 
+const normalizeProvider = (p) => (p === 'kiro' ? 'kiro' : p === 'api' ? 'api' : 'agy');
+
 // ---------- STATUS ----------
 app.get('/api/status', async (req, res) => {
   const admin = isAdmin(req);
   const kiroStatus = await kiro.getKiroStatus(admin);
+  const apiStatus = hermes.getApiStatus(admin);
   res.json({
     ok: true,
     email: agy.whoamiEmail(),
@@ -476,20 +480,70 @@ app.get('/api/status', async (req, res) => {
     isAdmin: admin,
     login: admin ? agy.getLoginState() : null,
     kiro: kiroStatus,
+    api: apiStatus,
     lockedModels: modelLocks.listLockedKeys(),
     limits: { files: MAX_UPLOAD_FILES, fileSizeMb: MAX_UPLOAD_MB },
   });
 });
 
-// ---------- MODELS (agy & kiro) ----------
+// ---------- MODELS (agy, kiro & api) ----------
 // Cache per akun dengan TTL 10 menit + dedupe request bersamaan; ?refresh=1 ambil realtime.
 // Daftar kosong tidak menimpa cache lama (misal saat timeout sementara).
 const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 let modelsCache = { email: undefined, at: 0, models: null, pending: null };
 let kiroModelsCache = { email: undefined, at: 0, models: null, pending: null };
+let apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
 app.get('/api/models', async (req, res) => {
-  const reqProvider = String(req.query.provider || 'agy').toLowerCase();
+  const reqProvider = normalizeProvider(String(req.query.provider || 'agy').toLowerCase());
   const force = !!req.query.refresh;
+
+  if (reqProvider === 'api') {
+    const email = hermes.getAccountFingerprint() || null;
+    const defModel = hermes.getConfig()?.defaultModel || hermes.DEFAULT_API_MODEL;
+    const fresh = apiModelsCache.email === email
+      && Array.isArray(apiModelsCache.models) && apiModelsCache.models.length > 0
+      && Date.now() - apiModelsCache.at < MODELS_CACHE_TTL_MS;
+
+    if (force || !fresh) {
+      if (!apiModelsCache.pending || apiModelsCache.email !== email) {
+        const prevModels = apiModelsCache.email === email && Array.isArray(apiModelsCache.models)
+          ? apiModelsCache.models : null;
+        const prevAt = apiModelsCache.email === email ? apiModelsCache.at : 0;
+        apiModelsCache.email = email;
+        apiModelsCache.pending = hermes.listApiModels()
+          .then((list) => {
+            if (Array.isArray(list) && list.length > 0) {
+              apiModelsCache = { email, at: Date.now(), models: list, pending: null };
+            } else {
+              apiModelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+            }
+            return apiModelsCache.models;
+          })
+          .catch(() => {
+            apiModelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+            return apiModelsCache.models;
+          });
+      }
+      const list = await apiModelsCache.pending;
+      return res.json({
+        ok: true,
+        provider: 'api',
+        email,
+        models: modelLocks.decorateModelsWithLocks('api', list || []),
+        default: defModel,
+        at: apiModelsCache.at || null,
+      });
+    }
+    return res.json({
+      ok: true,
+      provider: 'api',
+      email,
+      models: modelLocks.decorateModelsWithLocks('api', apiModelsCache.models),
+      default: defModel,
+      at: apiModelsCache.at || null,
+      cached: true,
+    });
+  }
 
   if (reqProvider === 'kiro') {
     const kiroSt = await kiro.getKiroStatus(false);
@@ -590,7 +644,7 @@ app.post('/api/admin/models/locks', requireAdmin, (req, res) => {
   const { provider = 'agy', action, modelId, allModelIds } = req.body || {};
   try {
     const lockedModels = modelLocks.applyLockAction({
-      provider: provider === 'kiro' ? 'kiro' : 'agy',
+      provider: normalizeProvider(String(provider).toLowerCase()),
       action: String(action || ''),
       modelId: modelId ? String(modelId) : '',
       allModelIds: Array.isArray(allModelIds) ? allModelIds.slice(0, 200).map(String) : [],
@@ -658,34 +712,45 @@ function toolLabel(name, p = {}, fallbackTitle = '') {
     execute_bash: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
     shell: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
     read_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
+    file_read: () => `Baca file ${f(p.path || p.Path)}`,
     fs_read: () => `Baca file ${f(p.path || p.Path)}`,
     view_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
     write_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
+    file_write: () => `Tulis file ${f(p.path || p.Path)}`,
     fs_write: () => `Tulis file ${f(p.path || p.Path)}`,
     write_to_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
     replace_file_content: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
     edit_file: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
+    file_edit: () => `Edit file ${f(p.path || p.Path)}`,
     list_dir: () => `Lihat isi folder ${f(p.Path || p.DirectoryPath || p.path) || '.'}`,
+    file_list: () => `Lihat isi folder ${f(p.path || p.Path) || '.'}`,
     grep_search: () => `Cari "${p.Query || p.Pattern || p.pattern || ''}"`,
+    code_search: () => `Cari kode "${p.query || p.pattern || ''}"`,
     grep: () => `Cari "${p.pattern || p.query || ''}"`,
     glob: () => `Cari file "${p.pattern || p.path || ''}"`,
     search_web: () => `Cari di web: ${p.query || p.Query || ''}`,
     web_search: () => `Cari di web: ${p.query || p.Query || ''}`,
     read_url_content: () => `Buka ${p.Url || p.url || ''}`,
+    read_url: () => `Buka ${p.url || p.Url || ''}`,
     web_fetch: () => `Buka ${p.url || p.Url || ''}`,
     ask_question: () => {
       const qs = Array.isArray(p.questions) ? p.questions : [];
       return `Bertanya: ${qs[0]?.question || ''}${qs.length > 1 ? ` (+${qs.length - 1} pertanyaan)` : ''}`;
     },
+    ask_user: () => `Bertanya: ${p.question || ''}`,
+    delegate_task: () => `Subagent ${p.role || 'general'}: ${p.task || ''}`,
+    delegate_parallel_tasks: () => `Swarm paralel (${Array.isArray(p.tasks) ? p.tasks.length : 0} subagent)`,
     invoke_subagent: () => `Subagent: ${p.Role || p.TypeName || 'background'}`,
     run_workflow: () => `Workflow: ${p.Description || 'menjalankan alur kerja'}`,
     schedule: () => 'Menjadwalkan timer',
   };
   return (map[name] ? map[name]() : (fallbackTitle || name.replace(/_/g, ' '))).slice(0, 160);
 }
-const toolKind = (n) => /command|terminal|bash|shell/.test(n) ? 'terminal' : /write|edit|replace/.test(n) ? 'edit'
-  : /read|view|list|grep|glob|find|search_file/.test(n) ? 'read' : /web|url|browser/.test(n) ? 'web'
-  : /question/.test(n) ? 'question' : 'tool';
+const toolKind = (n) => /command|terminal|bash|shell|process_session|run_code|execute_code_rpc/.test(n) ? 'terminal'
+  : /write|edit|replace|patch|undo/.test(n) ? 'edit'
+  : /read|view|list|grep|glob|find|search_file|code_search|code_intel|extract_document|vision/.test(n) ? 'read'
+  : /web|url|browser|http_request/.test(n) ? 'web'
+  : /question|ask_user/.test(n) ? 'question' : 'tool';
 
 // Respons NDJSON: replay event job mulai `since`, lalu ikuti event baru sampai `done`.
 // Putusnya koneksi TIDAK membatalkan job — klien bisa menyambung lagi lewat GET /api/chat/stream.
@@ -785,25 +850,31 @@ async function runChatJob(job, slug, prompt, st) {
   });
 
   try {
-    const isKiro = st.provider === 'kiro';
+    const prov = normalizeProvider(st.provider);
     if (agy.isQueueFull()) job.emit({ type: 'queued' });
     const r = await agy.runQueued(slug, () => {
       job.emit({ type: 'start' });
-      if (isKiro) {
+      if (prov === 'kiro') {
         return kiro.kiroPromptLive(slug, prompt, st.model, st.kiro_session_id, onEvent, signal);
+      }
+      if (prov === 'api') {
+        return hermes.apiPromptLive(slug, prompt, st.model, st.api_session_id, onEvent, signal, { onQuestion });
       }
       return agy.agyPromptLive(slug, prompt, st.model, st.conversation_id, onEvent, signal, { onQuestion });
     }, signal);
     const raw = r.raw_output || r.response || '';
     // Jangan tulis ulang state.json kalau obrolan sudah dihapus (cegah folder yatim setelah DELETE)
     if (job.deleted) {
-      if (r.conversation_id) {
-        if (isKiro) await kiro.deleteKiroSession(r.conversation_id);
+      if (prov === 'api') {
+        hermes.deleteApiSessionData(slug);
+      } else if (r.conversation_id) {
+        if (prov === 'kiro') await kiro.deleteKiroSession(r.conversation_id);
         else agy.deleteConversationData(r.conversation_id);
       }
     } else {
       if (r.conversation_id) {
-        if (isKiro) st.kiro_session_id = r.conversation_id;
+        if (prov === 'kiro') st.kiro_session_id = r.conversation_id;
+        else if (prov === 'api') st.api_session_id = r.conversation_id;
         else st.conversation_id = r.conversation_id;
       }
       if (r.usage) { st.last_usage = r.usage; st.last_model = st.model; st.last_ts = Date.now(); }
@@ -820,14 +891,16 @@ async function runChatJob(job, slug, prompt, st) {
     }
     job.emit({
       type: 'done', ok: !cancelled && r.status === 'SUCCESS', cancelled, timedOut,
-      provider: isKiro ? 'kiro' : 'agy',
+      provider: prov,
       answer, model: st.model, usage: r.usage || null,
       durationSec: Math.round((Date.now() - started) / 1000),
       limit: lim ? { ...lim, resetIn: agy.extractResetIn(raw) } : null,
       needLogin: !cancelled && (
-        isKiro
-          ? /not (logged|signed) in|please log in|authentication required|session expired/i.test(raw)
-          : (!!agy.extractLoginUrl(raw) || /not (logged|signed) in|login required|unauthenticated|auth(entication)? required/i.test(raw))
+        prov === 'api'
+          ? !!r.needLogin
+          : prov === 'kiro'
+            ? /not (logged|signed) in|please log in|authentication required|session expired/i.test(raw)
+            : (!!agy.extractLoginUrl(raw) || /not (logged|signed) in|login required|unauthenticated|auth(entication)? required/i.test(raw))
       ),
     });
   } catch (e) {
@@ -853,13 +926,16 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
 
     // Tentukan provider obrolan (terkunci otomatis ke provider awal begitu obrolan sudah memiliki sesi)
     const existingState = agy.readState(slug);
-    const hasStarted = !!(existingState.conversation_id || existingState.kiro_session_id);
+    const hasStarted = !!(existingState.conversation_id || existingState.kiro_session_id || existingState.api_session_id);
     const effectiveProvider = hasStarted
-      ? (existingState.provider === 'kiro' ? 'kiro' : 'agy')
-      : (reqProvider === 'kiro' || existingState.provider === 'kiro' ? 'kiro' : 'agy');
-    const candidateModel = model
-      || existingState.model
-      || (effectiveProvider === 'kiro' ? kiro.DEFAULT_KIRO_MODEL : agy.DEFAULT_MODEL);
+      ? normalizeProvider(existingState.provider)
+      : normalizeProvider(String(reqProvider || existingState.provider || 'agy').toLowerCase());
+    const defaultModelForProvider = effectiveProvider === 'kiro'
+      ? kiro.DEFAULT_KIRO_MODEL
+      : effectiveProvider === 'api'
+        ? (hermes.getConfig()?.defaultModel || hermes.DEFAULT_API_MODEL)
+        : agy.DEFAULT_MODEL;
+    const candidateModel = model || existingState.model || defaultModelForProvider;
 
     // Tolak eksekusi jika user non-admin mencoba memakai model yang sedang dikunci
     if (!isAdmin(req) && modelLocks.isModelLocked(effectiveProvider, candidateModel)) {
@@ -871,7 +947,18 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
       });
     }
 
-    if (effectiveProvider === 'kiro') {
+    if (effectiveProvider === 'api') {
+      if (!hermes.isConfigured()) {
+        cleanupTempFiles(req.files);
+        return ndjsonOnce(res, {
+          type: 'done',
+          ok: false,
+          needLogin: true,
+          provider: 'api',
+          answer: 'Belum mengatur Base URL & API Key. Buka menu Akun → bagian API.',
+        });
+      }
+    } else if (effectiveProvider === 'kiro') {
       const kiroSt = await kiro.getKiroStatus(false);
       if (!kiroSt.loggedIn) {
         cleanupTempFiles(req.files);
@@ -893,7 +980,7 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
     const st = agy.readState(slug);
     st.provider = effectiveProvider;
     if (model) st.model = model;
-    if (!st.model) st.model = effectiveProvider === 'kiro' ? kiro.DEFAULT_KIRO_MODEL : agy.DEFAULT_MODEL;
+    if (!st.model) st.model = defaultModelForProvider;
     if (!st.title) st.title = (String(text || '').replace(/\s+/g, ' ').trim() || files[0]?.name || slug).slice(0, 80);
     agy.writeState(slug, st);
 
@@ -975,28 +1062,70 @@ app.delete('/api/chats/:chatId', async (req, res) => {
   for (const id of convIds) agyDataRemoved += agy.deleteConversationData(id);
   let kiroDataRemoved = 0;
   for (const id of kiroIds) kiroDataRemoved += await kiro.deleteKiroSession(id);
-  res.json({ ok: true, slug, containerRemoved: removed, sessionDeleted: deletedDir, agyDataRemoved, kiroDataRemoved });
+  const apiDataRemoved = hermes.deleteApiSessionData(slug);
+  res.json({ ok: true, slug, containerRemoved: removed, sessionDeleted: deletedDir, agyDataRemoved, kiroDataRemoved, apiDataRemoved });
 });
 
-// reset percakapan 1 chat (hapus conversation_id / kiro_session_id & riwayat internal lama)
+// reset percakapan 1 chat (hapus conversation_id / kiro_session_id / api_session_id & riwayat internal lama)
 app.post('/api/chat/reset', async (req, res) => {
   const slug = agy.slugify(req.body?.chatId || 'default');
   const st = agy.readState(slug);
   const prevId = st.conversation_id;
   const prevKiroId = st.kiro_session_id;
+  const hadApi = !!(st.api_session_id || st.provider === 'api');
   delete st.conversation_id;
   delete st.kiro_session_id;
+  delete st.api_session_id;
   agy.writeState(slug, st);
   const agyDataRemoved = prevId ? agy.deleteConversationData(prevId) : 0;
   const kiroDataRemoved = prevKiroId ? await kiro.deleteKiroSession(prevKiroId) : 0;
-  res.json({ ok: true, agyDataRemoved, kiroDataRemoved });
+  const apiDataRemoved = hadApi ? hermes.deleteApiSessionData(slug) : 0;
+  res.json({ ok: true, agyDataRemoved, kiroDataRemoved, apiDataRemoved });
 });
 
-// ---------- QUOTA (/usage asli dari CLI agy & kiro) — dedupe request bersamaan; ?refresh=1 ambil realtime ----------
+// ---------- QUOTA (/usage asli dari CLI agy, kiro & api) — dedupe request bersamaan; ?refresh=1 ambil realtime ----------
 let quotaCache = { email: null, at: 0, groups: null, pending: null };
 let kiroQuotaCache = { email: null, at: 0, usage: null, pending: null };
+let apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
 app.get('/api/quota', async (req, res) => {
-  const reqProvider = String(req.query.provider || 'agy').toLowerCase();
+  const reqProvider = normalizeProvider(String(req.query.provider || 'agy').toLowerCase());
+
+  if (reqProvider === 'api') {
+    if (!hermes.isConfigured()) return res.json({ ok: false, provider: 'api', needLogin: true });
+    const email = hermes.getAccountFingerprint();
+    const fresh = apiQuotaCache.email === email && apiQuotaCache.usage && Date.now() - apiQuotaCache.at < 15_000;
+    if (!fresh || req.query.refresh) {
+      if (!apiQuotaCache.pending || apiQuotaCache.email !== email) {
+        const prevUsage = apiQuotaCache.email === email ? apiQuotaCache.usage : null;
+        const prevAt = apiQuotaCache.email === email ? apiQuotaCache.at : 0;
+        apiQuotaCache.email = email;
+        apiQuotaCache.pending = hermes.getApiQuota().then((usage) => {
+          if (usage) apiQuotaCache = { email, at: Date.now(), usage, pending: null };
+          else apiQuotaCache = { email, at: prevAt, usage: prevUsage, pending: null };
+          return apiQuotaCache.usage;
+        }).catch(() => {
+          apiQuotaCache = { email, at: prevAt, usage: prevUsage, pending: null };
+          return apiQuotaCache.usage;
+        });
+      }
+      const usage = await apiQuotaCache.pending;
+      return res.json({
+        ok: !!usage,
+        provider: 'api',
+        email,
+        usage: usage || null,
+        at: usage ? apiQuotaCache.at : null,
+      });
+    }
+    return res.json({
+      ok: true,
+      provider: 'api',
+      email,
+      usage: apiQuotaCache.usage,
+      at: apiQuotaCache.at,
+      cached: true,
+    });
+  }
 
   if (reqProvider === 'kiro') {
     const kiroSt = await kiro.getKiroStatus(false);
@@ -1082,6 +1211,21 @@ app.get('/api/kiro/login/status', requireAdmin, async (req, res) => {
 app.post('/api/kiro/login/cancel', requireAdmin, async (req, res) => res.json(await kiro.cancelKiroLogin()));
 app.post('/api/kiro/logout', requireAdmin, async (req, res) => res.json(await kiro.logoutKiro()));
 
+// ---------- KONFIGURASI PROVIDER API (Base URL + API Key — khusus admin) ----------
+app.post('/api/custom-api/config', requireAdmin, async (req, res) => {
+  const r = await hermes.updateApiConfig(req.body || {});
+  if (!r.ok) return res.status(400).json(r);
+  apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
+  apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
+  res.json(r);
+});
+app.post('/api/custom-api/logout', requireAdmin, (req, res) => {
+  const r = hermes.logoutApiConfig();
+  apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
+  apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
+  res.json(r);
+});
+
 // ---------- SANDBOX (Docker per chat) ----------
 app.get('/api/sandbox/status', async (req, res) => {
   const slug = agy.slugify(req.query.chatId || 'default');
@@ -1125,7 +1269,10 @@ app.get('/api/admin/chats', requireAdmin, async (req, res) => {
   const chats = [];
   for (const slug of slugs) {
     const sessionRoot = path.join(agy.BASE, slug);
-    const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
+    const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, {
+      kiroSessionMtimeMs: kiro.kiroSessionMtimeMs,
+      apiSessionMtimeMs: hermes.apiSessionMtimeMs,
+    });
     const aj = activeMap.get(slug) || null;
     const sb = sandboxes.get(agySandbox.slugSafe(slug)) || null;
     if (aj) {
@@ -1173,11 +1320,16 @@ app.get('/api/admin/chats/:chatId', requireAdmin, async (req, res) => {
     return res.status(404).json({ ok: false, error: 'Sesi tidak ditemukan.' });
   }
 
-  const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
+  const sum = summarizeSession(slug, sessionRoot, BRAIN_DIR, {
+    kiroSessionMtimeMs: kiro.kiroSessionMtimeMs,
+    apiSessionMtimeMs: hermes.apiSessionMtimeMs,
+  });
   let messages;
   if (sum.provider === 'kiro') {
     const kiroSessId = sum.kiroSessionId || runningJob?.conversationId || null;
     messages = kiro.parseKiroTranscriptMessages(kiroSessId, sessionRoot, { toolLabel, toolKind }).messages;
+  } else if (sum.provider === 'api') {
+    messages = hermes.parseApiTranscriptMessages(slug, sessionRoot).messages;
   } else {
     const convId = sum.conversationId || runningJob?.conversationId || null;
     messages = parseTranscriptMessages(BRAIN_DIR, convId, sessionRoot, { toolLabel, toolKind }).messages;
@@ -1292,7 +1444,10 @@ app.post('/api/library', (req, res) => {
       for (const ent of entries) {
         if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'default') continue;
         const sessionDir = path.join(agy.BASE, ent.name);
-        const sum = summarizeSession(ent.name, sessionDir, BRAIN_DIR, { kiroSessionMtimeMs: kiro.kiroSessionMtimeMs });
+        const sum = summarizeSession(ent.name, sessionDir, BRAIN_DIR, {
+          kiroSessionMtimeMs: kiro.kiroSessionMtimeMs,
+          apiSessionMtimeMs: hermes.apiSessionMtimeMs,
+        });
         if (sum) chatInputs.push({ id: sum.id, title: sum.title, updatedAt: sum.updatedAt });
       }
     } catch (err) {
@@ -1316,6 +1471,7 @@ app.post('/api/library', (req, res) => {
     chats: chatInputs,
     agy,
     kiro,
+    hermes,
     brainBaseDir: BRAIN_DIR,
     resolveChatFile,
   });

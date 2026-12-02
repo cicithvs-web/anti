@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Moon, Type, Gauge, ChevronRight, X, Sun, Monitor, Clock,
-  CalendarDays, RefreshCw, Smartphone, Bell, BellOff, Sparkles, Coins,
+  CalendarDays, RefreshCw, Smartphone, Bell, BellOff, Sparkles, Coins, Wallet,
 } from 'lucide-react';
 import { cachedQuota, isQuotaPending, loadQuota } from '../services/ai';
 import { PROVIDERS } from '../data/models';
@@ -94,9 +94,16 @@ function QuotaSkeleton() {
   );
 }
 
-function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }) {
-  const [tab, setTab] = useState(() => (initialProvider === 'kiro' ? 'kiro' : 'agy'));
-  const activeEmail = tab === 'kiro' ? kiroEmail : accountEmail;
+function fmtCompactNum(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toLocaleString('id-ID', { maximumFractionDigits: 2 })}M`;
+  if (v >= 1000) return `${(v / 1000).toLocaleString('id-ID', { maximumFractionDigits: 1 })}K`;
+  return v.toLocaleString('id-ID');
+}
+
+function LimitPanel({ onBack, accountEmail, kiroEmail, apiEmail, initialProvider = 'agy' }) {
+  const [tab, setTab] = useState(() => (initialProvider === 'kiro' ? 'kiro' : initialProvider === 'api' ? 'api' : 'agy'));
+  const activeEmail = tab === 'kiro' ? kiroEmail : tab === 'api' ? apiEmail : accountEmail;
 
   const [agyData, setAgyData] = useState(() => {
     const c = cachedQuota(accountEmail, 'agy');
@@ -106,8 +113,12 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
     const c = cachedQuota(kiroEmail, 'kiro');
     return { usage: c?.usage || null, at: c?.at || null };
   });
-  const [refreshingMap, setRefreshingMap] = useState({ agy: false, kiro: false });
-  const [errMap, setErrMap] = useState({ agy: '', kiro: '' });
+  const [apiData, setApiData] = useState(() => {
+    const c = cachedQuota(apiEmail, 'api');
+    return { usage: c?.usage || null, at: c?.at || null };
+  });
+  const [refreshingMap, setRefreshingMap] = useState({ agy: false, kiro: false, api: false });
+  const [errMap, setErrMap] = useState({ agy: '', kiro: '', api: '' });
   const [now, setNow] = useState(() => Date.now());
   const aliveRef = useRef(true);
 
@@ -117,7 +128,7 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
   }, []);
 
   const fetchProviderQuota = useCallback((prov, force = true) => {
-    const targetEmail = prov === 'kiro' ? kiroEmail : accountEmail;
+    const targetEmail = prov === 'kiro' ? kiroEmail : prov === 'api' ? apiEmail : accountEmail;
     setRefreshingMap((prev) => ({ ...prev, [prov]: true }));
     setErrMap((prev) => ({ ...prev, [prov]: '' }));
 
@@ -126,17 +137,23 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
         if (!aliveRef.current) return;
         if (r.needLogin) {
           if (prov === 'kiro') setKiroData({ usage: null, at: null });
+          else if (prov === 'api') setApiData({ usage: null, at: null });
           else setAgyData({ groups: null, at: null });
           setErrMap((prev) => ({
             ...prev,
             [prov]: prov === 'kiro'
               ? 'Login Kiro dulu lewat menu Akun untuk melihat sisa Credit.'
-              : 'Login Antigravity dulu lewat menu Akun untuk melihat limit asli.',
+              : prov === 'api'
+                ? 'Atur Base URL & API Key dulu lewat menu Akun untuk melihat saldo API.'
+                : 'Login Antigravity dulu lewat menu Akun untuk melihat limit asli.',
           }));
         } else if (!r.ok) {
           setErrMap((prev) => ({ ...prev, [prov]: r.error || 'Gagal mengambil kuota terbaru.' }));
         } else if (prov === 'kiro') {
           setKiroData({ usage: r.usage || null, at: r.at || Date.now() });
+          setNow(Date.now());
+        } else if (prov === 'api') {
+          setApiData({ usage: r.usage || null, at: r.at || Date.now() });
           setNow(Date.now());
         } else {
           setAgyData({ groups: r.groups || [], at: r.at || Date.now() });
@@ -153,13 +170,16 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
           setRefreshingMap((prev) => ({ ...prev, [prov]: false }));
         }
       });
-  }, [accountEmail, kiroEmail]);
+  }, [accountEmail, kiroEmail, apiEmail]);
 
   useEffect(() => {
     const c = cachedQuota(activeEmail, tab);
     if (tab === 'kiro') {
       if (c) setKiroData({ usage: c.usage, at: c.at });
       else setKiroData({ usage: null, at: null });
+    } else if (tab === 'api') {
+      if (c) setApiData({ usage: c.usage, at: c.at });
+      else setApiData({ usage: null, at: null });
     } else if (c) {
       setAgyData({ groups: c.groups, at: c.at });
     } else {
@@ -183,8 +203,8 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
   const tabIndex = Math.max(0, PROVIDERS.findIndex((p) => p.id === tab));
   const refreshing = !!refreshingMap[tab];
   const err = errMap[tab] || '';
-  const hasPayload = tab === 'kiro' ? !!kiroData.usage : !!agyData.groups;
-  const updatedAt = tab === 'kiro' ? kiroData.at : agyData.at;
+  const hasPayload = tab === 'kiro' ? !!kiroData.usage : tab === 'api' ? !!apiData.usage : !!agyData.groups;
+  const updatedAt = tab === 'kiro' ? kiroData.at : tab === 'api' ? apiData.at : agyData.at;
 
   const statusText = refreshing
     ? (hasPayload ? 'Memperbarui kuota terbaru…' : 'Mengambil kuota…')
@@ -369,6 +389,90 @@ function LimitPanel({ onBack, accountEmail, kiroEmail, initialProvider = 'agy' }
           )}
         </>
       )}
+
+      {tab === 'api' && apiData.usage && (() => {
+        const u = apiData.usage;
+        const unitPrefix = u.unit === 'USD' ? '$' : '';
+        const unitSuffix = u.unit && u.unit !== 'USD' ? ` ${u.unit}` : ' USD';
+        const hasCap = u.supported && u.limit !== null && u.limit !== undefined && Number(u.limit) > 0 && !u.unlimited;
+        const limitVal = hasCap ? Number(u.limit) : 0;
+        const remVal = u.remaining !== null && u.remaining !== undefined ? Number(u.remaining) : limitVal;
+        const usedVal = Number(u.used) || 0;
+        const pct = hasCap ? Math.max(0, Math.min(100, (remVal / limitVal) * 100)) : 100;
+        const barPct = Math.round(pct * 10) / 10;
+
+        return (
+          <section className="limit-group">
+            <div className="limit-group-head">
+              <span className="limit-group-name">{u.planName || 'Saldo API'}</span>
+              {u.host && <span className="limit-plan-email">{u.host}</span>}
+            </div>
+            {!u.supported ? (
+              <div className="limit-row">
+                <span className="limit-icon"><Wallet size={18} /></span>
+                <span className="limit-body" style={{ flex: 1 }}>
+                  <span className="limit-label">Koneksi API Aktif</span>
+                  <span className="limit-desc">{u.note || 'Gateway tidak menyediakan endpoint info saldo.'}</span>
+                </span>
+              </div>
+            ) : (
+              <div className="limit-row">
+                <span className="limit-icon"><Wallet size={18} /></span>
+                <span className="limit-body" style={{ flex: 1 }}>
+                  <span className="limit-label">
+                    {hasCap
+                      ? `Sisa ${unitPrefix}${fmtCredits(remVal)} / ${unitPrefix}${fmtCredits(limitVal)}${unitSuffix} (${Math.round(pct)}%)`
+                      : u.remaining !== null && u.remaining !== undefined
+                        ? `Saldo ${unitPrefix}${fmtCredits(remVal)}${unitSuffix}`
+                        : 'Tanpa Batas (Unlimited)'}
+                  </span>
+                  {hasCap && (
+                    <span style={{ display: 'block', height: 6, borderRadius: 3, background: 'var(--border)', margin: '6px 0', overflow: 'hidden' }}>
+                      <span style={{
+                        display: 'block',
+                        height: '100%',
+                        width: `${barPct}%`,
+                        borderRadius: 3,
+                        background: pct > 50 ? '#22c55e' : pct > 20 ? '#f59e0b' : '#ef4444',
+                        transition: 'width .6s ease',
+                      }} />
+                    </span>
+                  )}
+                  <span className="limit-desc">
+                    Terpakai {unitPrefix}{fmtCredits(usedVal)}{unitSuffix}
+                    {u.mode ? ` · Mode ${u.mode}` : ''}
+                    {u.expiresAt ? ` · Berlaku hingga ${fmtKiroReset(u.expiresAt)}` : ''}
+                  </span>
+                  {(u.today || u.total) && (
+                    <div className="api-stat-grid">
+                      {u.today && (
+                        <div className="api-stat-card">
+                          <small>Hari Ini</small>
+                          <strong>
+                            {u.today.requests !== undefined ? `${fmtCompactNum(u.today.requests)} req` : ''}
+                            {u.today.totalTokens !== undefined ? ` · ${fmtCompactNum(u.today.totalTokens)} tok` : ''}
+                            {u.today.cost !== undefined ? ` (${unitPrefix}${fmtCredits(u.today.cost)})` : ''}
+                          </strong>
+                        </div>
+                      )}
+                      {u.total && (
+                        <div className="api-stat-card">
+                          <small>Total Pemakaian</small>
+                          <strong>
+                            {u.total.requests !== undefined ? `${fmtCompactNum(u.total.requests)} req` : ''}
+                            {u.total.totalTokens !== undefined ? ` · ${fmtCompactNum(u.total.totalTokens)} tok` : ''}
+                            {u.total.cost !== undefined && u.total.requests === undefined ? `${unitPrefix}${fmtCredits(u.total.cost)}${unitSuffix}` : ''}
+                          </strong>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </span>
+              </div>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }
@@ -392,6 +496,7 @@ export default function SettingsSheet({
   onChangeFont,
   accountEmail,
   kiroEmail,
+  apiEmail,
   defaultProvider = 'agy',
 }) {
   const [page, setPage] = useState('main'); // 'main' | 'font' | 'limit'
@@ -436,7 +541,13 @@ export default function SettingsSheet({
         loadQuota({ provider: 'kiro', email: kiroEmail, refresh: true }).catch(() => {});
       }
     }
-  }, [open, accountEmail, kiroEmail]);
+    if (apiEmail) {
+      const ca = cachedQuota(apiEmail, 'api');
+      if (!ca?.at || Date.now() - ca.at > FRESH_PREFETCH_MS) {
+        loadQuota({ provider: 'api', email: apiEmail, refresh: true }).catch(() => {});
+      }
+    }
+  }, [open, accountEmail, kiroEmail, apiEmail]);
 
   useEffect(() => {
     if (open) {
@@ -473,7 +584,7 @@ export default function SettingsSheet({
             </div>
 
             <Card icon={Type} title="Gaya font" subtitle={font} onClick={() => setPage('font')} />
-            <Card icon={Gauge} title="Limit" subtitle="Kuota pemakaian Antigravity & Kiro" onClick={() => setPage('limit')} />
+            <Card icon={Gauge} title="Limit" subtitle="Kuota pemakaian Antigravity, Kiro & API" onClick={() => setPage('limit')} />
             {notifState?.supported && (() => {
               const active = !!notifState.enabled && !!notifState.granted && notifState.systemEnabled !== false;
               const denied = !!notifState.enabled && (!notifState.granted || notifState.systemEnabled === false);
@@ -529,6 +640,7 @@ export default function SettingsSheet({
             onBack={() => setPage('main')}
             accountEmail={accountEmail}
             kiroEmail={kiroEmail}
+            apiEmail={apiEmail}
             initialProvider={defaultProvider}
           />
         )}

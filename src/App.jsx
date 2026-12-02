@@ -24,7 +24,7 @@ import {
   getAdminChats, getAdminChat, updateAdminChat, sleepAdminChat, updateModelLocks, adminLogin,
 } from './services/ai';
 import {
-  MODELS, KIRO_MODELS, DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_KIRO_MODEL, DEFAULT_UPLOAD_LIMITS,
+  MODELS, KIRO_MODELS, API_MODELS, DEFAULT_PROVIDER, DEFAULT_MODEL, DEFAULT_KIRO_MODEL, DEFAULT_API_MODEL, DEFAULT_UPLOAD_LIMITS,
 } from './data/models';
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -41,13 +41,19 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sheet, setSheet] = useState(null); // 'attach' | 'model' | null
   // provider & model default untuk chat BARU (= pilihan terakhir saat mulai obrolan baru)
-  const [provider, setProvider] = useState(() => (localStorage.getItem('provider') === 'kiro' ? 'kiro' : DEFAULT_PROVIDER));
+  const [provider, setProvider] = useState(() => {
+    const saved = localStorage.getItem('provider');
+    return saved === 'kiro' || saved === 'api' ? saved : DEFAULT_PROVIDER;
+  });
   const [model, setModel] = useState(() => localStorage.getItem('model') || DEFAULT_MODEL);
   const [kiroModel, setKiroModel] = useState(() => localStorage.getItem('kiro_model') || DEFAULT_KIRO_MODEL);
+  const [apiModel, setApiModel] = useState(() => localStorage.getItem('api_model') || DEFAULT_API_MODEL);
   const [models, setModels] = useState(() => cachedModels('agy')?.list || MODELS);
   const [kiroModels, setKiroModels] = useState(() => cachedModels('kiro')?.list || KIRO_MODELS);
+  const [apiModels, setApiModels] = useState(() => cachedModels('api')?.list || API_MODELS);
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [kiroModelsRefreshing, setKiroModelsRefreshing] = useState(false);
+  const [apiModelsRefreshing, setApiModelsRefreshing] = useState(false);
   const [attachments, setAttachments] = useState([]);
   const [attachError, setAttachError] = useState('');
   // Foto yang sedang dibuka di editor: { item, index } — index null = foto baru, angka = lampiran yang diedit ulang
@@ -297,7 +303,21 @@ export default function App() {
 
   // daftar model per provider: dari cache sessionStorage (TTL 10 menit), diambil ulang kalau kadaluarsa / akun berganti / klik refresh
   const refreshModels = useCallback((prov = 'agy', force = false) => {
-    const target = prov === 'kiro' ? 'kiro' : 'agy';
+    const target = prov === 'kiro' ? 'kiro' : prov === 'api' ? 'api' : 'agy';
+    if (target === 'api') {
+      if (force) setApiModelsRefreshing(true);
+      return loadModels({ provider: 'api', email: account?.api?.email ?? undefined, force })
+        .then((list) => {
+          if (list?.length) {
+            setApiModels(list);
+            if (account?.api?.configured) {
+              setApiModel((cur) => (list.some((m) => m.id === cur) ? cur : list[0].id));
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => { if (force) setApiModelsRefreshing(false); });
+    }
     if (target === 'kiro') {
       if (force) setKiroModelsRefreshing(true);
       return loadModels({ provider: 'kiro', email: account?.kiro?.email ?? undefined, force })
@@ -324,12 +344,13 @@ export default function App() {
       })
       .catch(() => {})
       .finally(() => { if (force) setModelsRefreshing(false); });
-  }, [account?.email, account?.loggedIn, account?.kiro?.email, account?.kiro?.loggedIn]);
+  }, [account?.email, account?.loggedIn, account?.kiro?.email, account?.kiro?.loggedIn, account?.api?.email, account?.api?.configured]);
 
   useEffect(() => {
     if (authed) {
       refreshModels('agy', false);
       refreshModels('kiro', false);
+      refreshModels('api', false);
     }
   }, [authed, refreshModels]);
 
@@ -345,14 +366,23 @@ export default function App() {
     () => kiroModels.map((m) => ({ ...m, locked: hasServerLocks ? lockedSet.has(`kiro:${m.id}`) : !!m.locked })),
     [kiroModels, hasServerLocks, lockedSet],
   );
+  const decoratedApiModels = useMemo(
+    () => apiModels.map((m) => ({ ...m, locked: hasServerLocks ? lockedSet.has(`api:${m.id}`) : !!m.locked })),
+    [apiModels, hasServerLocks, lockedSet],
+  );
 
   const active = visibleChats.find(c => c.id === activeId);
   const isChatLocked = !!(active && ((active.messages?.length || 0) > 0 || active.serverChat));
   const chatProvider = active ? (active.provider || 'agy') : provider;
-  const chatModel = active?.model || (chatProvider === 'kiro' ? kiroModel : model);
-  const activeModelList = chatProvider === 'kiro' ? decoratedKiroModels : decoratedModels;
+  const chatModel = active?.model || (chatProvider === 'kiro' ? kiroModel : chatProvider === 'api' ? apiModel : model);
+  const activeModelList = chatProvider === 'kiro'
+    ? decoratedKiroModels
+    : chatProvider === 'api'
+      ? decoratedApiModels
+      : decoratedModels;
+  const fallbackModelList = chatProvider === 'kiro' ? KIRO_MODELS : chatProvider === 'api' ? API_MODELS : MODELS;
   const rawModelName = activeModelList.find(m => m.id === chatModel)?.name
-    || (chatProvider === 'kiro' ? KIRO_MODELS : MODELS).find(m => m.id === chatModel)?.name
+    || fallbackModelList.find(m => m.id === chatModel)?.name
     || chatModel;
   const modelName = chatProvider === 'kiro' && chatModel === 'auto' ? 'Kiro · Auto' : rawModelName;
 
@@ -369,8 +399,14 @@ export default function App() {
       const openKiro = decoratedKiroModels.find((m) => !m.locked);
       if (openKiro && openKiro.id !== kiroModel) setKiroModel(openKiro.id);
     }
+    const curApiLocked = decoratedApiModels.find((m) => m.id === apiModel)?.locked;
+    if (curApiLocked) {
+      const openApi = decoratedApiModels.find((m) => !m.locked);
+      if (openApi && openApi.id !== apiModel) setApiModel(openApi.id);
+    }
     if (active?.model) {
-      const list = (active.provider || 'agy') === 'kiro' ? decoratedKiroModels : decoratedModels;
+      const p = active.provider || 'agy';
+      const list = p === 'kiro' ? decoratedKiroModels : p === 'api' ? decoratedApiModels : decoratedModels;
       if (list.find((m) => m.id === active.model)?.locked) {
         const fallback = list.find((m) => !m.locked);
         if (fallback && fallback.id !== active.model) {
@@ -378,11 +414,12 @@ export default function App() {
         }
       }
     }
-  }, [account, canManageModels, decoratedModels, decoratedKiroModels, model, kiroModel, active, setChatModel]);
+  }, [account, canManageModels, decoratedModels, decoratedKiroModels, decoratedApiModels, model, kiroModel, apiModel, active, setChatModel]);
 
   useEffect(() => { localStorage.setItem('provider', provider); }, [provider]);
   useEffect(() => { localStorage.setItem('model', model); }, [model]);
   useEffect(() => { localStorage.setItem('kiro_model', kiroModel); }, [kiroModel]);
+  useEffect(() => { localStorage.setItem('api_model', apiModel); }, [apiModel]);
 
   const handleModelLockAction = async ({ provider: prov, action, modelId, allModelIds }) => {
     const r = await updateModelLocks({ provider: prov, action, modelId, allModelIds });
@@ -402,9 +439,10 @@ export default function App() {
   };
 
   const changeModel = (id, selectedProvider = chatProvider) => {
-    const nextProv = selectedProvider === 'kiro' ? 'kiro' : 'agy';
+    const nextProv = selectedProvider === 'kiro' ? 'kiro' : selectedProvider === 'api' ? 'api' : 'agy';
     if (!isChatLocked) setProvider(nextProv);
     if (nextProv === 'kiro') setKiroModel(id);
+    else if (nextProv === 'api') setApiModel(id);
     else setModel(id);
 
     if (!active) return;
@@ -417,7 +455,7 @@ export default function App() {
   };
 
   const switchProviderOnNewChat = (nextProv) => {
-    const cleanProv = nextProv === 'kiro' ? 'kiro' : 'agy';
+    const cleanProv = nextProv === 'kiro' ? 'kiro' : nextProv === 'api' ? 'api' : 'agy';
     setProvider(cleanProv);
     setActiveSection('chat');
     setActiveId(null);
@@ -952,7 +990,7 @@ export default function App() {
         onStopChat={stopChat}
         onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
         onOpenAccount={() => { setDrawerOpen(false); setAccountOpen(true); }}
-        loggedIn={!!(account?.loggedIn || account?.kiro?.loggedIn)}
+        loggedIn={!!(account?.loggedIn || account?.kiro?.loggedIn || account?.api?.configured)}
       />
 
       <AttachSheet open={sheet === 'attach'} onClose={() => setSheet(null)}
@@ -974,8 +1012,8 @@ export default function App() {
         provider={chatProvider}
         lockedProvider={isChatLocked ? chatProvider : null}
         model={chatModel}
-        listsByProvider={{ agy: decoratedModels, kiro: decoratedKiroModels }}
-        refreshingByProvider={{ agy: modelsRefreshing, kiro: kiroModelsRefreshing }}
+        listsByProvider={{ agy: decoratedModels, kiro: decoratedKiroModels, api: decoratedApiModels }}
+        refreshingByProvider={{ agy: modelsRefreshing, kiro: kiroModelsRefreshing, api: apiModelsRefreshing }}
         isAdmin={canManageModels}
         adminEnabled={!!account?.adminEnabled}
         onOpenProvider={(prov) => refreshModels(prov, false)}
@@ -1000,6 +1038,7 @@ export default function App() {
         font={font} onChangeFont={setFont}
         accountEmail={account?.email}
         kiroEmail={account?.kiro?.email}
+        apiEmail={account?.api?.email}
         defaultProvider={chatProvider}
       />
 

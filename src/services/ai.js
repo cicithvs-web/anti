@@ -63,6 +63,23 @@ export const kiroLoginStart = () => post('/api/kiro/login');
 export const kiroLoginStatus = () => jfetch('/api/kiro/login/status');
 export const kiroLoginCancel = () => post('/api/kiro/login/cancel');
 export const kiroLogout = () => post('/api/kiro/logout');
+
+export async function customApiSaveConfig(payload) {
+  const r = await post('/api/custom-api/config', payload);
+  try {
+    sessionStorage.removeItem('models_cache_api_v1');
+    sessionStorage.removeItem('quota_cache_api_v1');
+  } catch {}
+  return r;
+}
+export async function customApiLogout() {
+  const r = await post('/api/custom-api/logout');
+  try {
+    sessionStorage.removeItem('models_cache_api_v1');
+    sessionStorage.removeItem('quota_cache_api_v1');
+  } catch {}
+  return r;
+}
 export const resetChat = (chatId) => post('/api/chat/reset', { chatId });
 export const stopChat = (chatId) => post('/api/chat/stop', { chatId });
 export const answerQuestion = ({ chatId, questionId, answers, skip = false }) =>
@@ -81,9 +98,14 @@ export const updateModelLocks = ({ provider = 'agy', action, modelId, allModelId
 export const getLibraryItems = ({ scope, chats, allServer = false }) =>
   post('/api/library', { scope, chats, allServer });
 
+const normalizeProv = (p) => (p === 'kiro' ? 'kiro' : p === 'api' ? 'api' : 'agy');
+
 // ---------- daftar model (cache sessionStorage, 10 menit, per provider & akun) ----------
 const MODELS_TTL = 10 * 60 * 1000;
-const modelsKeyFor = (provider = 'agy') => (provider === 'kiro' ? 'models_cache_kiro_v1' : 'models_cache_v1');
+const modelsKeyFor = (provider = 'agy') => {
+  const p = normalizeProv(provider);
+  return p === 'kiro' ? 'models_cache_kiro_v1' : p === 'api' ? 'models_cache_api_v1' : 'models_cache_v1';
+};
 
 export function cachedModels(provider = 'agy') {
   try { return JSON.parse(sessionStorage.getItem(modelsKeyFor(provider)) || 'null'); } catch { return null; }
@@ -92,7 +114,7 @@ export function cachedModels(provider = 'agy') {
 const modelsPendingMap = new Map(); // provider -> { promise, forced }
 
 export async function loadModels({ provider = 'agy', email, force = false } = {}) {
-  const prov = provider === 'kiro' ? 'kiro' : 'agy';
+  const prov = normalizeProv(provider);
   const c = cachedModels(prov);
   const fresh = c?.list?.length && Date.now() - c.at < MODELS_TTL && (email === undefined || c.email === email);
   if (fresh && !force) return c.list;
@@ -122,15 +144,20 @@ export async function loadModels({ provider = 'agy', email, force = false } = {}
 }
 
 // ---------- kuota (cache sessionStorage per provider untuk tampilan awal sambil auto-refresh realtime) ----------
-const quotaKeyFor = (provider = 'agy') => (provider === 'kiro' ? 'quota_cache_kiro_v1' : 'quota_cache_v1');
+const quotaKeyFor = (provider = 'agy') => {
+  const p = normalizeProv(provider);
+  return p === 'kiro' ? 'quota_cache_kiro_v1' : p === 'api' ? 'quota_cache_api_v1' : 'quota_cache_v1';
+};
 
 export function cachedQuota(email, provider = 'agy') {
   try {
-    const prov = provider === 'kiro' ? 'kiro' : 'agy';
+    const prov = normalizeProv(provider);
     const c = JSON.parse(sessionStorage.getItem(quotaKeyFor(prov)) || 'null');
     if (!c) return null;
     if (prov === 'kiro') {
       if (!c.usage || !Array.isArray(c.usage.usageBreakdowns)) return null;
+    } else if (prov === 'api') {
+      if (!c.usage || typeof c.usage !== 'object') return null;
     } else if (!Array.isArray(c.groups)) {
       return null;
     }
@@ -140,10 +167,10 @@ export function cachedQuota(email, provider = 'agy') {
 }
 
 const quotaPendingMap = new Map(); // provider -> { email, promise }
-export const isQuotaPending = (provider = 'agy') => quotaPendingMap.has(provider === 'kiro' ? 'kiro' : 'agy');
+export const isQuotaPending = (provider = 'agy') => quotaPendingMap.has(normalizeProv(provider));
 
 export async function loadQuota({ provider = 'agy', email, refresh = true } = {}) {
-  const prov = provider === 'kiro' ? 'kiro' : 'agy';
+  const prov = normalizeProv(provider);
   const cur = quotaPendingMap.get(prov);
   if (!cur || cur.email !== email) {
     const p = getQuota({ provider: prov, refresh })
@@ -156,6 +183,14 @@ export async function loadQuota({ provider = 'agy', email, refresh = true } = {}
           if (r.ok && r.usage && Array.isArray(r.usage.usageBreakdowns)) {
             const entry = { email: r.email ?? email ?? null, at: r.at || Date.now(), usage: r.usage };
             try { sessionStorage.setItem(quotaKeyFor('kiro'), JSON.stringify(entry)); } catch {}
+            return { ...r, at: entry.at };
+          }
+          return r;
+        }
+        if (prov === 'api') {
+          if (r.ok && r.usage && typeof r.usage === 'object') {
+            const entry = { email: r.email ?? email ?? null, at: r.at || Date.now(), usage: r.usage };
+            try { sessionStorage.setItem(quotaKeyFor('api'), JSON.stringify(entry)); } catch {}
             return { ...r, at: entry.at };
           }
           return r;
@@ -249,6 +284,9 @@ export function formatDone(done) {
   if (done.needLogin && !done.ok) {
     if (done.provider === 'kiro') {
       throw new Error('🔑 Belum login ke akun Kiro CLI. Tap avatar di kiri bawah → Login dengan Builder ID.');
+    }
+    if (done.provider === 'api') {
+      throw new Error('🔑 Konfigurasi API belum diatur atau API Key ditolak. Tap avatar di kiri bawah → bagian API.');
     }
     throw new Error('🔑 Belum login ke akun AI. Tap avatar di kiri bawah → Login dengan Google.');
   }
