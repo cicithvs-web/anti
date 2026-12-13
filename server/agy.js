@@ -18,16 +18,96 @@ export { SANDBOX_IMAGE, getSafeContainerName };
 // container sandbox, jadi bisa dibaca langsung dari host.
 export const TOKEN_FILE = process.env.AGY_TOKEN_FILE || path.join(GEMINI_DATA_DIR, 'antigravity-cli/antigravity-oauth-token');
 export const BASE = path.join(__dirname, 'sessions');
-const TOKEN_BAK = path.join(__dirname, 'auth-backup', 'antigravity-oauth-token.bak');
+const AUTH_BACKUP_DIR = path.join(__dirname, 'auth-backup');
+// Dinamis: kelola SEMUA file berawalan `antigravity-oauth-token*` di folder state agy
+// (format lama, `-unified`, `-unified-session`, maupun nama baru di update agy berikutnya).
+const TOKEN_DIR = path.dirname(TOKEN_FILE);
+const TOKEN_PREFIX = path.basename(TOKEN_FILE);
+
+function listTokenFiles({ includeTmp = false } = {}) {
+  try {
+    return fs.readdirSync(TOKEN_DIR)
+      .filter((name) => name.startsWith(TOKEN_PREFIX) && (includeTmp || (!name.endsWith('.tmp') && !name.endsWith('.lock'))))
+      .map((name) => {
+        const full = path.join(TOKEN_DIR, name);
+        try {
+          const st = fs.statSync(full);
+          if (!st.isFile()) return null;
+          return { name, full, size: st.size, mtimeMs: st.mtimeMs };
+        } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => {
+        // Prioritaskan file token utama (bukan -session), lalu file terbaru
+        const aSess = a.name.endsWith('-session') ? 1 : 0;
+        const bSess = b.name.endsWith('-session') ? 1 : 0;
+        if (aSess !== bSess) return aSess - bSess;
+        return b.mtimeMs - a.mtimeMs;
+      });
+  } catch { return []; }
+}
+
+function readTokenEmail(filePath) {
+  try {
+    if (fs.statSync(filePath).size === 0) return null;
+    const d = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!d || typeof d !== 'object') return null;
+    const email = d.id_token_email || d.email || d.user_email;
+    if (email) return String(email);
+    if (d.token || d.access_token || d.refresh_token) return '(email tidak diketahui)';
+    return null;
+  } catch { return null; }
+}
+
+function authDropBackups() {
+  try {
+    for (const name of fs.readdirSync(AUTH_BACKUP_DIR)) {
+      if (name.startsWith(TOKEN_PREFIX) && name.endsWith('.bak')) {
+        try { fs.unlinkSync(path.join(AUTH_BACKUP_DIR, name)); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function authBackupAndRemove() {
+  try { fs.mkdirSync(AUTH_BACKUP_DIR, { recursive: true }); } catch {}
+  authDropBackups();
+  for (const { name, full } of listTokenFiles({ includeTmp: true })) {
+    try {
+      fs.copyFileSync(full, path.join(AUTH_BACKUP_DIR, `${name}.bak`));
+      fs.unlinkSync(full);
+    } catch {}
+  }
+}
+
+function authRestore() {
+  // Bersihkan sisa file setengah jadi sebelum memulihkan backup akun lama
+  for (const { full } of listTokenFiles({ includeTmp: true })) {
+    try { fs.unlinkSync(full); } catch {}
+  }
+  try {
+    for (const name of fs.readdirSync(AUTH_BACKUP_DIR)) {
+      if (name.startsWith(TOKEN_PREFIX) && name.endsWith('.bak')) {
+        const orig = name.slice(0, -4);
+        try { fs.copyFileSync(path.join(AUTH_BACKUP_DIR, name), path.join(TOKEN_DIR, orig)); } catch {}
+      }
+    }
+  } catch {}
+}
+
+const hasAnyToken = () => !!whoamiEmail();
 export const DEFAULT_MODEL = 'gemini-3.8-flash-high'; // fallback sama dgn bot.js
 
 fs.mkdirSync(BASE, { recursive: true });
-fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true });
+fs.mkdirSync(TOKEN_DIR, { recursive: true });
 
 // ---------- auth ----------
 export function whoamiEmail() {
-  try { return JSON.parse(fs.readFileSync(TOKEN_FILE, 'utf8')).id_token_email || '(email tidak diketahui)'; }
-  catch { return null; }
+  for (const { full } of listTokenFiles()) {
+    const email = readTokenEmail(full);
+    if (email) return email;
+  }
+  return null;
 }
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '');
 export function extractLoginUrl(buf) {
@@ -52,7 +132,7 @@ function _topicDir(d, slug) {
   const fileGuide = '\n\n## Mengirim file hasil di chat\nSimpan setiap file hasil kerja di folder ./project/ (atau folder kerja). Pada jawaban akhir, selalu berikan tautan Markdown dengan nama file relatif untuk setiap file yang perlu diunduh, misalnya [hasil.zip](hasil.zip) atau [script.py](script.py). Jika menghasilkan beberapa file terkait, sertakan tautan ke file satu per satu (tanpa mengulang media yang sudah ditampilkan langsung dengan ![...]) dan buat ZIP berisi semuanya agar pengguna bisa mengunduh sekaligus lewat tombol unduh di chat. Jangan gunakan tautan bertipe file:// atau path absolut di teks jawaban akhir.\n';
   const uploadGuide = '\n\n## File upload dari pengguna\nFile yang di-upload pengguna otomatis tersimpan di folder ./project/uploads/. Baca file di sana untuk menjawab; salin hasil kerja yang relevan ke ./project/ bila perlu.\n';
   const sandboxGuideHeading = '## Lingkungan Sandbox & Paket Bersama';
-  const sandboxGuide = `\n\n${sandboxGuideHeading}\n- Sandbox ini sudah dilengkapi langsung dengan Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript), \`ffmpeg\`, \`ffprobe\`, \`sox\`, \`imagemagick\`, \`webp\`, \`librsvg2-bin\`, \`graphviz\`, \`poppler-utils\`, \`mupdf-tools\` (\`mutool\`), \`qpdf\`, \`ghostscript\`, \`pandoc\`, \`tesseract-ocr\` (eng+ind), \`sqlite3\`, \`ripgrep\`, \`fd\`, \`jq\`, serta paket Python lengkap (\`numpy\`, \`scipy\`, \`pandas\`, \`matplotlib\`, \`seaborn\`, \`plotly\`, \`pillow\`, \`opencv-python\`, \`qrcode\`, \`yt-dlp\`, \`pypdf\`, \`pdfplumber\`, \`reportlab\`, \`fpdf2\`, \`weasyprint\`, \`python-docx\`, \`openpyxl\`, \`xlsxwriter\`, \`python-pptx\`, \`requests\`, \`httpx\`, \`beautifulsoup4\`, \`fastapi\`, \`uvicorn\`, \`flask\`). Cek ketersediaan tool/library terlebih dahulu sebelum meng-install.\n- Folder \`/opt/shared\` terhubung lintas seluruh sandbox: paket baru umum yang di-install lewat \`pip install\`, \`npm install -g\`, \`apt-get install\`, atau binary yang ditaruh di \`/opt/shared/bin\` otomatis dibagikan ke semua sandbox lain secara aman.\n- **Isolasi versi spesifik:** jika proyek di obrolan ini membutuhkan versi library tertentu/lama yang berbeda dari versi bawaan (downgrade atau pin versi ketat), gunakan environment lokal proyek (\`python3 -m venv .venv\` untuk Python atau \`./node_modules\` lokal untuk Node.js) dan jangan menjalankan \`pip install --upgrade\`/\`--force-reinstall\` di luar \`.venv\` agar tidak mengubah versi global di \`/opt/shared\` milik obrolan lain.\n- **Proses background & tes server:** untuk server web, tunnel, atau proses yang harus terus hidup di latar belakang, wajib jalankan lewat \`run_command\` tersendiri dengan \`IsDaemon: true\` (hindari \`&\` biasa di skrip non-daemon karena child process yang masih aktif akan menahan pipe output terminal tetap terbuka). Selalu sertakan \`NotificationTimeoutSeconds\` (mis. \`45\`–\`90\`) pada perintah non-daemon yang berpotensi lama, serta pasang batas waktu eksplisit pada request tes (seperti \`curl -m 5\`).\n`;
+  const sandboxGuide = `\n\n${sandboxGuideHeading}\n- Sandbox ini sudah dilengkapi langsung dengan Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript), \`ffmpeg\`, \`ffprobe\`, \`sox\`, \`imagemagick\`, \`webp\`, \`librsvg2-bin\`, \`graphviz\`, \`poppler-utils\`, \`mupdf-tools\` (\`mutool\`), \`qpdf\`, \`ghostscript\`, \`pandoc\`, \`tesseract-ocr\` (eng+ind), \`sqlite3\`, \`ripgrep\`, \`fd\`, \`jq\`, serta paket Python lengkap (\`numpy\`, \`scipy\`, \`pandas\`, \`matplotlib\`, \`seaborn\`, \`plotly\`, \`pillow\`, \`opencv-python\`, \`qrcode\`, \`yt-dlp\`, \`pypdf\`, \`pdfplumber\`, \`reportlab\`, \`fpdf2\`, \`weasyprint\`, \`python-docx\`, \`openpyxl\`, \`xlsxwriter\`, \`python-pptx\`, \`requests\`, \`httpx\`, \`beautifulsoup4\`, \`fastapi\`, \`uvicorn\`, \`flask\`). Cek ketersediaan tool/library terlebih dahulu sebelum meng-install.\n- Folder \`/opt/shared\` terhubung lintas seluruh sandbox: paket baru umum yang di-install lewat \`pip install\`, \`npm install -g\`, \`apt-get install\`, atau binary yang ditaruh di \`/opt/shared/bin\` otomatis dibagikan ke semua sandbox lain secara aman.\n- **Isolasi versi spesifik:** jika proyek di obrolan ini membutuhkan versi library tertentu/lama yang berbeda dari versi bawaan (downgrade atau pin versi ketat), gunakan environment lokal proyek (\`python3 -m venv .venv\` untuk Python atau \`./node_modules\` lokal untuk Node.js) dan jangan menjalankan \`pip install --upgrade\`/\`--force-reinstall\` di luar \`.venv\` agar tidak mengubah versi global di \`/opt/shared\` milik obrolan lain.\n- **Proses background, anti-hang & tes server:** untuk server web, tunnel, atau proses yang harus terus hidup di latar belakang, wajib jalankan lewat \`run_command\` tersendiri dengan \`IsDaemon: true\` (hindari \`&\` biasa di skrip non-daemon karena child process yang masih aktif akan menahan pipe output terminal tetap terbuka). Setiap skrip Node.js/Python yang membuka browser (Playwright/Puppeteer), HTTP server lokal, atau worker wajib ditutup eksplisit dengan \`process.exit(0)\` / \`sys.exit(0)\` di akhir agar tidak menggantung di event loop. Selalu sertakan \`NotificationTimeoutSeconds\` (mis. \`60\`–\`300\`) pada perintah non-daemon yang berpotensi lama (build, render, encode) agar segera dibangunkan bila proses macet, serta pasang batas waktu eksplisit pada request tes (seperti \`curl -m 5\`).\n`;
 
   if (!fs.existsSync(agentsMd)) {
     fs.writeFileSync(agentsMd, `# AGENTS — ${slug}\n\nKamu adalah agent coding di folder proyek "${slug}".\nSemua file yang di-upload user ada di folder ./project/uploads/.\nKerjakan tugas di dalam folder ini. Tulis catatan penting ke AGENTS.md ini.\n\nFormat Tabel & Respon:\n- Jika user meminta perbandingan, jadwal, daftar harga, spesifikasi, atau data terstruktur, selalu sajikan dalam format Markdown Table standar.\n- Berikan respon yang ramah, ringkas, solutif, dan profesional${imageGuide}${mediaGuide}${fileGuide}${uploadGuide}${sandboxGuide}\nDibuat otomatis: ${new Date().toLocaleString('id-ID')}\n`);
@@ -67,7 +147,7 @@ function _topicDir(d, slug) {
       );
       updated = true;
     }
-    if (current.includes(sandboxGuideHeading) && (!current.includes('Isolasi versi spesifik:') || !current.includes('Proses background & tes server:'))) {
+    if (current.includes(sandboxGuideHeading) && (!current.includes('Isolasi versi spesifik:') || !current.includes('Proses background, anti-hang & tes server:'))) {
       current = current.replace(
         new RegExp(`\\n*${sandboxGuideHeading}[\\s\\S]*?(?=\\n## |\\nDibuat otomatis:|$)`),
         `\n\n${sandboxGuide.trim()}`,
@@ -415,17 +495,14 @@ function loginCleanup(restoreOld) {
   try { clearTimeout(loginState.timeout); } catch {}
   try { loginState.proc.kill('SIGKILL'); } catch {}
   try { killAgy('default'); } catch {}
-  if (restoreOld && loginState.hadOld && fs.existsSync(TOKEN_BAK)) fs.copyFileSync(TOKEN_BAK, TOKEN_FILE);
+  if (restoreOld && loginState.hadOld) authRestore();
   loginState = null;
 }
 
 export async function startLogin() {
   if (loginState) return { ok: false, error: 'Masih ada proses login berjalan.', ...getLoginState() };
-  const hadOld = fs.existsSync(TOKEN_FILE);
-  try { fs.mkdirSync(path.dirname(TOKEN_BAK), { recursive: true }); } catch {}
-  if (hadOld) {
-    try { fs.copyFileSync(TOKEN_FILE, TOKEN_BAK); fs.unlinkSync(TOKEN_FILE); } catch {}
-  }
+  const hadOld = hasAnyToken();
+  authBackupAndRemove();
   let proc;
   try {
     await ensureSandbox('default');
@@ -436,7 +513,7 @@ export async function startLogin() {
       'script', '-qfc', `stty cols 2000 rows 50 2>/dev/null; ${AGY_BIN_IN_SANDBOX}`, '/dev/null'],
       { stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (e) {
-    if (hadOld) { try { fs.copyFileSync(TOKEN_BAK, TOKEN_FILE); } catch {} }
+    if (hadOld) authRestore();
     return { ok: false, error: `Gagal menyiapkan sandbox login: ${e.message}` };
   }
   loginState = { proc, poll: null, timeout: null, url: null, status: 'preparing', email: null, hadOld };
@@ -455,10 +532,10 @@ export async function startLogin() {
 
   st.poll = setInterval(() => {
     if (loginState !== st) return;
-    if (fs.existsSync(TOKEN_FILE)) {
-      const email = whoamiEmail() || 'akun baru';
+    const email = whoamiEmail();
+    if (email) {
       loginCleanup(false);
-      try { fs.unlinkSync(TOKEN_BAK); } catch {}
+      authDropBackups();
       lastLoginResult = { status: 'success', email };
     } else if (!st.url && Date.now() - st.started > 30000) {
       loginCleanup(true);
@@ -490,7 +567,6 @@ export function logout() {
   if (loginState) return { ok: false, error: 'Selesaikan/batalkan proses login dulu.' };
   const email = whoamiEmail();
   if (!email) return { ok: false, error: 'Memang belum login.' };
-  try { fs.mkdirSync(path.dirname(TOKEN_BAK), { recursive: true }); fs.copyFileSync(TOKEN_FILE, TOKEN_BAK); } catch {}
-  try { fs.unlinkSync(TOKEN_FILE); } catch {}
+  authBackupAndRemove();
   return { ok: true, email };
 }

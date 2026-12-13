@@ -15,7 +15,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const SANDBOX_IMAGE = process.env.AGY_SANDBOX_IMAGE || 'antigpt-sandbox:latest';
 export const SANDBOX_HOME = process.env.AGY_SANDBOX_HOME || '/home/AntiGPT';
-export const AGY_BIN_IN_SANDBOX = process.env.AGY_SANDBOX_BIN || '/root/.local/bin/agy';
+export const AGY_BIN_HOST = process.env.AGY_HOST_BIN || '/root/.local/bin/agy';
+export const AGY_BIN_IN_SANDBOX = process.env.AGY_SANDBOX_BIN || '/opt/shared/bin/agy';
 export const KIRO_BIN_HOST = process.env.KIRO_HOST_BIN || '/root/.local/bin/kiro-cli';
 export const KIRO_BIN_IN_SANDBOX = '/root/.local/bin/kiro-cli';
 export const KIRO_STATE_DIR = process.env.KIRO_STATE_DIR || '/root/.kiro';
@@ -38,6 +39,17 @@ export const SANDBOX_SCHEMA_VERSION = '3';
 function ensureSharedDirs() {
   for (const sub of ['.locks', 'bin', 'pyuser', 'npm', 'cache/pip', 'cache/npm', 'cache/uv', 'apt/deb-pool']) {
     fs.mkdirSync(path.join(SHARED_PACKAGES_DIR, sub), { recursive: true });
+  }
+  // Seed binary agy bersama di /opt/shared/bin/agy agar semua container memakai versi
+  // yang sama (saat auto-updater naik versi, container login & semua chat sandbox tetap seragam).
+  const sharedAgy = path.join(SHARED_PACKAGES_DIR, 'bin', 'agy');
+  if (!fs.existsSync(sharedAgy) && fs.existsSync(AGY_BIN_HOST)) {
+    try {
+      const tmp = sharedAgy + '.seed.tmp';
+      fs.copyFileSync(AGY_BIN_HOST, tmp);
+      fs.chmodSync(tmp, 0o755);
+      fs.renameSync(tmp, sharedAgy);
+    } catch {}
   }
 }
 
@@ -119,7 +131,18 @@ async function ensureAntigravity(containerName) {
   const check = `${AGY_BIN_IN_SANDBOX} --version`;
   const ensureCurl = `command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq curl ca-certificates)`;
   const install = `${ensureCurl} && curl -fsSL https://antigravity.google/cli/install.sh | bash`;
-  const script = `if ! command -v agy >/dev/null 2>&1 && [ ! -x ${AGY_BIN_IN_SANDBOX} ]; then echo "[sandbox] menginstall antigravity..."; ${install}; fi; ${check}`;
+  // Pastikan /opt/shared/bin/agy terisi, lalu symlink /root/.local/bin/agy -> /opt/shared/bin/agy
+  // agar pemanggilan lewat PATH maupun AGY_BIN_IN_SANDBOX selalu memakai 1 binary bersama.
+  const script = [
+    `if [ ! -x "${AGY_BIN_IN_SANDBOX}" ]; then`,
+    `  if [ ! -x /root/.local/bin/agy ]; then echo "[sandbox] menginstall antigravity..."; ${install}; fi`,
+    `  if [ -x /root/.local/bin/agy ] && [ "${AGY_BIN_IN_SANDBOX}" = "/opt/shared/bin/agy" ]; then`,
+    `    mkdir -p /opt/shared/bin && cp -a /root/.local/bin/agy /opt/shared/bin/.agy.tmp && chmod 0755 /opt/shared/bin/.agy.tmp && mv -f /opt/shared/bin/.agy.tmp /opt/shared/bin/agy`,
+    `  fi`,
+    `fi`,
+    `if [ -x /opt/shared/bin/agy ] && [ ! -L /root/.local/bin/agy ]; then mkdir -p /root/.local/bin && ln -sf /opt/shared/bin/agy /root/.local/bin/agy; fi`,
+    check,
+  ].join('\n');
   try {
     await execFileP('docker', ['exec', containerName, 'bash', '-c', script], { timeout: 5 * 60 * 1000 });
   } catch (err) {
@@ -145,6 +168,17 @@ export function ensureSandbox(slug) {
 }
 
 const syncedAptMtime = new Map(); // containerName -> mtimeMs terakhir sync-shared-apt
+const linkedSharedAgy = new Set(); // containerName yang sudah dipastikan symlink agy -> /opt/shared/bin/agy
+
+async function ensureSharedAgyLink(containerName) {
+  if (linkedSharedAgy.has(containerName)) return;
+  try {
+    await execFileP('docker', ['exec', containerName, 'sh', '-c',
+      'if [ -x /opt/shared/bin/agy ] && [ ! -L /root/.local/bin/agy ]; then mkdir -p /root/.local/bin && ln -sf /opt/shared/bin/agy /root/.local/bin/agy; fi'],
+      { stdio: ['pipe', 'pipe', 'pipe'], timeout: 15_000 });
+    linkedSharedAgy.add(containerName);
+  } catch {}
+}
 
 async function syncExtraAptPackagesIfNeeded(containerName) {
   const extraFile = path.join(SHARED_PACKAGES_DIR, 'apt', 'extra-packages.txt');
@@ -184,11 +218,13 @@ async function ensureSandboxOnce(slug) {
     if (runningStr !== 'true') {
       await execFileP('docker', ['start', containerName], { stdio: ['pipe', 'pipe', 'pipe'] });
     }
+    await ensureSharedAgyLink(containerName);
     await syncExtraAptPackagesIfNeeded(containerName);
     return containerName;
   } catch {
     const image = await ensureSandboxImage();
     syncedAptMtime.delete(containerName);
+    linkedSharedAgy.delete(containerName);
     try { fs.mkdirSync(KIRO_STATE_DIR, { recursive: true }); } catch {}
     try { fs.mkdirSync(KIRO_DATA_DIR, { recursive: true }); } catch {}
     const kiroMounts = [];

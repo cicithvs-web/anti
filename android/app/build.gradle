@@ -2,9 +2,9 @@ plugins {
     id 'com.android.application'
 }
 
-def appUrl = project.hasProperty('APP_URL') ? project.property('APP_URL') : 'https://gay.my.id'
-def appVersionCode = project.hasProperty('VERSION_CODE') ? project.property('VERSION_CODE').toInteger() : 5
-def appVersionName = project.hasProperty('VERSION_NAME') ? project.property('VERSION_NAME') : '1.0.4'
+def appUrl = project.hasProperty('APP_URL') ? project.property('APP_URL') : 'https://ai.muram.me'
+def appVersionCode = project.hasProperty('VERSION_CODE') ? project.property('VERSION_CODE').toInteger() : 6
+def appVersionName = project.hasProperty('VERSION_NAME') ? project.property('VERSION_NAME') : '1.0.5'
 
 def ksFile = file('../keystore/antigpt-release.jks')
 def ksPassword = System.getenv('ANTIGPT_KS_PASS') ?: 'antigpt-release-2026'

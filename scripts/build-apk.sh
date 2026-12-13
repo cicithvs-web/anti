@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_URL="${APP_URL:-https://gay.my.id}"
-VERSION_NAME="${VERSION_NAME:-1.0.4}"
-VERSION_CODE="${VERSION_CODE:-5}"
+APP_URL="${APP_URL:-https://ai.muram.me}"
+VERSION_NAME="${VERSION_NAME:-1.0.5}"
+VERSION_CODE="${VERSION_CODE:-6}"
 IMAGE_NAME="antigpt-android-builder:latest"
 
 mkdir -p "${ROOT_DIR}/android/keystore" "${ROOT_DIR}/releases"
