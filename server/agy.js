@@ -7,10 +7,10 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  ensureSandbox, spawnInSandbox, killAgy,
+  ensureSandbox, spawnInSandbox, killAgy, resetSandbox, touchSandbox, onSandboxStop,
   getSafeContainerName, AGY_BIN_IN_SANDBOX, SANDBOX_IMAGE, GEMINI_DATA_DIR, SANDBOX_HOME,
 } from './sandboxManager.js';
-import { runAcpTurn } from './acpClient.js';
+import { createAcpWorker } from './acpClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export { SANDBOX_IMAGE, getSafeContainerName };
@@ -96,7 +96,13 @@ function authRestore() {
 }
 
 const hasAnyToken = () => !!whoamiEmail();
-export const DEFAULT_MODEL = 'gemini-3.8-flash-high'; // fallback sama dgn bot.js
+export const DEFAULT_MODEL = 'gemini-4-neon-high';
+let authGeneration = 1; // naik setiap login/ganti akun/logout agar warm worker akun lama otomatis dibersihkan
+const loginSuccessHooks = new Set();
+export function onLoginSuccess(fn) {
+  if (typeof fn === 'function') loginSuccessHooks.add(fn);
+  return () => loginSuccessHooks.delete(fn);
+}
 
 fs.mkdirSync(BASE, { recursive: true });
 fs.mkdirSync(TOKEN_DIR, { recursive: true });
@@ -343,74 +349,341 @@ export function agyPromptStream(slug, text, model, conversationId, onEvent, sign
   });
 }
 
-// ---------- agyPromptAcp: 1 giliran lewat `agy acp` (JSON-RPC stdio) di sandbox ----------
-// Hasil sama bentuknya dengan agyPromptStream. Tambahan: onQuestion(question) → Promise<{action, content}>
-// dipanggil saat AI memakai ask_question; selama menunggu, idle/max timeout dijeda.
-export function agyPromptAcp(slug, text, model, conversationId, onEvent, signal, { onQuestion } = {}) {
-  return new Promise(async (resolve) => {
-    if (signal?.aborted) { resolve({ status: 'CANCELLED', response: '', cancelled: true }); return; }
-    let proc;
-    let timedOut = null; // 'idle' | 'max' | null
-    try {
-      proc = await spawnInSandbox(slug, [AGY_BIN_IN_SANDBOX, 'acp', '--dangerously-skip-permissions'], {
-        timeoutMs: PROMPT_MAX_MIN > 0 ? PROMPT_MAX_MIN * 60 * 1000 : 0,
-        idleTimeoutMs: PROMPT_IDLE_MIN > 0 ? PROMPT_IDLE_MIN * 60 * 1000 : 0,
-        onTimeout: (reason) => { timedOut = reason || 'max'; killAgy(slug); },
-      });
-    } catch (e) {
-      resolve({ status: 'ERROR', response: String(e.message || e), error: String(e) });
-      return;
-    }
-    let out = '';
-    const appendOut = (s) => { out += s; if (out.length > MAX_RAW_OUT) out = out.slice(-MAX_RAW_OUT); };
-    proc.stdin?.on('error', () => {});
-    proc.stderr.on('data', (d) => appendOut(d.toString()));
-    let closed = false;
-    const closedP = new Promise((r) => proc.on('close', () => { closed = true; r(); }));
-    const stop = () => { try { proc.kill('SIGKILL'); } catch {} killAgy(slug); };
-    if (signal) {
-      if (signal.aborted) stop();
-      else signal.addEventListener('abort', stop, { once: true });
-    }
+// ---------- Warm Persistent `agy acp` Pool + Pre-Warm ----------
+// Menjaga proses `agy acp` tetap hangat di RAM lintas giliran (seperti `agy` langsung di terminal),
+// sehingga tidak perlu cold-boot binary 375 MB + loadCodeAssist + fetchAvailableModels di setiap pesan.
+const MAX_WARM_ACP = Math.max(1, parseInt(process.env.AGY_WARM_POOL_MAX || '6', 10) || 6);
+const WARM_IDLE_MS = Math.max(60_000, (parseFloat(process.env.AGY_WARM_IDLE_MIN || '20') || 20) * 60 * 1000);
+const DRAFT_IDLE_MS = 5 * 60 * 1000;
+const acpPool = new Map(); // slug -> { worker, spawnPromise, busy, authKey, lastUsedAt, idleTimer, draftTimer, isDraft }
 
-    const r = await runAcpTurn(proc, {
-      cwd: SANDBOX_HOME, text, model, conversationId, onEvent, signal,
+function currentAuthKey() {
+  const email = whoamiEmail();
+  return email ? `${authGeneration}:${email}` : '';
+}
+
+function clearEntryTimers(entry) {
+  if (!entry) return;
+  if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
+  if (entry.draftTimer) { clearTimeout(entry.draftTimer); entry.draftTimer = null; }
+}
+
+export function closeWarmSession(slug, { killContainer = false, immediate = false } = {}) {
+  const clean = slugify(slug || 'default');
+  const entry = acpPool.get(clean);
+  if (entry) {
+    acpPool.delete(clean);
+    clearEntryTimers(entry);
+    if (entry.worker) {
+      if (immediate) entry.worker.killNow();
+      else entry.worker.close().catch(() => {});
+    }
+  }
+  if (killContainer) {
+    try { killAgy(clean); } catch {}
+  }
+}
+
+export function closeAllWarmSessions({ immediate = false } = {}) {
+  for (const slug of [...acpPool.keys()]) {
+    closeWarmSession(slug, { killContainer: immediate, immediate });
+  }
+}
+
+// Tutup worker hangat otomatis bila container sandbox-nya di-stop / reset / terkena reaper
+onSandboxStop((slug) => closeWarmSession(slug));
+
+function evictOverflowIdleWorkers(exceptSlug = '') {
+  const idleEntries = [...acpPool.entries()]
+    .filter(([k, e]) => k !== exceptSlug && !e.busy)
+    .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
+  while (acpPool.size > MAX_WARM_ACP && idleEntries.length) {
+    const [victimSlug] = idleEntries.shift();
+    closeWarmSession(victimSlug);
+  }
+}
+
+function armWarmIdleTimer(slug, entry) {
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => {
+    if (acpPool.get(slug) === entry && !entry.busy) {
+      closeWarmSession(slug);
+    }
+  }, WARM_IDLE_MS);
+  entry.idleTimer.unref?.();
+}
+
+function armDraftCleanupTimer(slug, entry) {
+  if (entry.draftTimer) clearTimeout(entry.draftTimer);
+  entry.draftTimer = setTimeout(async () => {
+    if (acpPool.get(slug) !== entry || entry.busy) return;
+    const sessionDir = path.join(BASE, slug);
+    const draftMarker = path.join(sessionDir, '.draft');
+    const stateFile = path.join(sessionDir, 'state.json');
+    if (!fs.existsSync(draftMarker) || fs.existsSync(stateFile)) return;
+    const preCreatedSid = entry.worker && !entry.worker.hasRunTurn() ? entry.worker.getSessionId() : null;
+    closeWarmSession(slug, { immediate: true });
+    await resetSandbox(slug).catch(() => {});
+    if (preCreatedSid) deleteConversationData(preCreatedSid);
+    try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch {}
+  }, DRAFT_IDLE_MS);
+  entry.draftTimer.unref?.();
+}
+
+async function acquireWarmWorker(slug, authKey, { isDraft = false } = {}) {
+  const existing = acpPool.get(slug);
+  if (existing) {
+    if (existing.authKey === authKey && !existing.worker?.isDead()) {
+      if (existing.spawnPromise) await existing.spawnPromise;
+      if (existing.worker && !existing.worker.isDead()) {
+        return { entry: existing, reused: true };
+      }
+    }
+    closeWarmSession(slug, { immediate: true });
+  }
+
+  const entry = {
+    worker: null,
+    spawnPromise: null,
+    busy: false,
+    authKey,
+    lastUsedAt: Date.now(),
+    idleTimer: null,
+    draftTimer: null,
+    isDraft,
+  };
+  acpPool.set(slug, entry);
+  evictOverflowIdleWorkers(slug);
+
+  entry.spawnPromise = (async () => {
+    const proc = await spawnInSandbox(slug, [AGY_BIN_IN_SANDBOX, 'acp', '--dangerously-skip-permissions']);
+    const worker = createAcpWorker(proc, {
+      cwd: SANDBOX_HOME,
       brainDir: path.join(AGY_CLI_DIR, 'brain'),
-      onActivity: () => proc.bumpIdle?.(),
-      onQuestion: onQuestion && (async (q) => {
-        proc.pauseTimers?.();
-        try { return await onQuestion(q); } finally { proc.resumeTimers?.(); }
-      }),
       log: (s) => console.warn(`[agy acp ${slug}] ${s}`),
     });
-    signal?.removeEventListener('abort', stop);
+    entry.worker = worker;
+    return worker;
+  })();
 
-    // Tutup sesi: stdin EOF → `agy acp` keluar sendiri (±0,5 dtk). Tunggu sampai benar-benar keluar
-    // sebelum resolve, supaya job berikutnya di chat ini tidak bentrok dengan proses lama.
-    if (!closed) {
-      try { proc.stdin.end(); } catch {}
-      const t = setTimeout(stop, 5000);
-      await closedP;
-      clearTimeout(t);
+  try {
+    await entry.spawnPromise;
+    return { entry, reused: false };
+  } catch (e) {
+    if (acpPool.get(slug) === entry) acpPool.delete(slug);
+    throw e;
+  } finally {
+    entry.spawnPromise = null;
+  }
+}
+
+/**
+ * Pre-warm container + proses `agy acp` di latar belakang (saat user membuka chat lama,
+ * baru ganti akun, atau mulai mengetik di layar Chat Baru).
+ */
+export async function prewarmAgyChat(rawSlug, { model, isDraft = false } = {}) {
+  if (AGY_MODE === 'print' || loginState) return { ok: false, reason: 'unavailable' };
+  const authKey = currentAuthKey();
+  if (!authKey) return { ok: false, reason: 'not_logged_in' };
+  if (isQueueFull()) return { ok: false, reason: 'queue_full' };
+
+  const slug = slugify(rawSlug || 'default');
+  if (!slug || slug === 'default') return { ok: false, reason: 'invalid_slug' };
+
+  const sessionDir = path.join(BASE, slug);
+  const stateFile = path.join(sessionDir, 'state.json');
+  const hasState = fs.existsSync(stateFile);
+
+  if (!hasState && !isDraft) {
+    return { ok: false, reason: 'no_session' };
+  }
+
+  const st = hasState ? readState(slug) : {};
+  if (hasState && st.provider && st.provider !== 'agy') {
+    return { ok: false, reason: 'not_agy' };
+  }
+
+  const cur = acpPool.get(slug);
+  if (cur?.busy) return { ok: true, busy: true };
+
+  if (!hasState && isDraft) {
+    topicDir(slug);
+    try { fs.writeFileSync(path.join(sessionDir, '.draft'), String(Date.now())); } catch {}
+  }
+
+  try {
+    const { entry } = await acquireWarmWorker(slug, authKey, { isDraft: !hasState && isDraft });
+    if (entry.busy) return { ok: true, busy: true };
+    const targetModel = model || st.model || DEFAULT_MODEL;
+    await entry.worker.prepareSession({
+      conversationId: st.conversation_id || null,
+      model: targetModel,
+    });
+    entry.lastUsedAt = Date.now();
+    touchSandbox(slug);
+    if (!hasState && isDraft) armDraftCleanupTimer(slug, entry);
+    else armWarmIdleTimer(slug, entry);
+    return { ok: true, warm: true, sessionId: entry.worker.getSessionId() };
+  } catch (e) {
+    closeWarmSession(slug);
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+export function isDraftSessionDir(slug) {
+  const sessionDir = path.join(BASE, slug);
+  return fs.existsSync(path.join(sessionDir, '.draft')) && !fs.existsSync(path.join(sessionDir, 'state.json'));
+}
+
+export function clearDraftMarker(slug) {
+  try { fs.unlinkSync(path.join(BASE, slug, '.draft')); } catch {}
+}
+
+// ---------- agyPromptAcp: 1 giliran lewat `agy acp` persisten di sandbox ----------
+// Hasil sama bentuknya dengan agyPromptStream. Tambahan: onQuestion(question) → Promise<{action, content}>
+// dipanggil saat AI memakai ask_question; selama menunggu, idle/max timeout dijeda.
+export async function agyPromptAcp(slug, text, model, conversationId, onEvent, signal, { onQuestion } = {}) {
+  if (signal?.aborted) return { status: 'CANCELLED', response: '', cancelled: true };
+  clearDraftMarker(slug);
+
+  const authKey = currentAuthKey();
+  const maxMs = PROMPT_MAX_MIN > 0 ? PROMPT_MAX_MIN * 60 * 1000 : 0;
+  const idleMs = PROMPT_IDLE_MIN > 0 ? PROMPT_IDLE_MIN * 60 * 1000 : 0;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let entry;
+    let reused = false;
+    try {
+      ({ entry, reused } = await acquireWarmWorker(slug, authKey));
+    } catch (e) {
+      return { status: 'ERROR', response: String(e.message || e), error: String(e) };
     }
 
-    const raw = `${out}${r.error ? `\n${r.error}` : ''}`;
-    // stderr agy acp berisi log biasa → deteksi limit hanya kalau gilirannya gagal (hindari salah deteksi)
+    clearEntryTimers(entry);
+    entry.busy = true;
+    entry.isDraft = false;
+    entry.lastUsedAt = Date.now();
+
+    let timedOut = null; // 'idle' | 'max' | null
+    let paused = false;
+    let maxTimer = null;
+    let idleTimer = null;
+    let maxRemaining = maxMs;
+    let maxStartedAt = Date.now();
+    let emittedAnything = false;
+
+    const clearTurnTimers = () => {
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    };
+    const triggerTimeout = (reason) => {
+      if (timedOut) return;
+      timedOut = reason || 'max';
+      clearTurnTimers();
+      closeWarmSession(slug, { killContainer: true, immediate: true });
+    };
+    const armIdle = () => {
+      if (!idleMs || timedOut || paused) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => triggerTimeout('idle'), idleMs);
+    };
+    const pauseTimers = () => {
+      if (timedOut || paused) return;
+      paused = true;
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; maxRemaining -= Date.now() - maxStartedAt; }
+    };
+    const resumeTimers = () => {
+      if (timedOut || !paused) return;
+      paused = false;
+      touchSandbox(slug);
+      if (maxMs) {
+        maxStartedAt = Date.now();
+        maxTimer = setTimeout(() => triggerTimeout('max'), Math.max(5000, maxRemaining));
+      }
+      armIdle();
+    };
+    const bumpActivity = () => {
+      if (timedOut || paused) return;
+      touchSandbox(slug);
+      armIdle();
+    };
+
+    if (maxMs) maxTimer = setTimeout(() => triggerTimeout('max'), maxMs);
+    if (idleMs) armIdle();
+
+    const onAbortHard = () => {
+      // Beri kesempatan 1,2 dtk bagi `session/cancel` JSON-RPC sebelum kill paksa bila masih menggantung
+      setTimeout(() => closeWarmSession(slug, { killContainer: true, immediate: true }), 1200).unref?.();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        clearTurnTimers();
+        closeWarmSession(slug, { killContainer: true, immediate: true });
+        return { status: 'CANCELLED', response: '', cancelled: true };
+      }
+      signal.addEventListener('abort', onAbortHard, { once: true });
+    }
+
+    const wrappedOnEvent = (ev) => {
+      if (ev.kind !== 'session') emittedAnything = true;
+      bumpActivity();
+      onEvent?.(ev);
+    };
+
+    const r = await entry.worker.runTurn({
+      text,
+      model,
+      conversationId,
+      onEvent: wrappedOnEvent,
+      signal,
+      onActivity: bumpActivity,
+      onQuestion: onQuestion && (async (q) => {
+        pauseTimers();
+        try { return await onQuestion(q); } finally { resumeTimers(); }
+      }),
+    });
+
+    clearTurnTimers();
+    signal?.removeEventListener('abort', onAbortHard);
+    entry.busy = false;
+    entry.lastUsedAt = Date.now();
+
+    // Jika worker hangat lama ternyata mati tepat sebelum giliran mulai, coba ulang sekali dengan worker segar
+    if (attempt === 0 && reused && !emittedAnything && r.status === 'ERROR' && r.closed && !timedOut && !signal?.aborted) {
+      closeWarmSession(slug, { immediate: true });
+      continue;
+    }
+
+    const raw = `${r.stderr || ''}${r.error ? `\n${r.error}` : ''}`;
     const lim = r.status === 'SUCCESS' ? null : detectLimit(raw);
+
     if (signal?.aborted || r.status === 'CANCELLED') {
-      resolve({ status: 'CANCELLED', response: '', cancelled: true, conversation_id: r.conversation_id });
-      return;
+      closeWarmSession(slug, { killContainer: true, immediate: true });
+      return { status: 'CANCELLED', response: '', cancelled: true, conversation_id: r.conversation_id };
     }
     if (timedOut && r.status !== 'SUCCESS') {
+      closeWarmSession(slug, { killContainer: true, immediate: true });
       const msg = timedOut === 'idle'
         ? `Tidak ada aktivitas dari AI selama ${PROMPT_IDLE_MIN} menit (kemungkinan proses macet). Kirim "lanjutkan" jika tugas belum selesai.`
         : `Batas waktu maksimal eksekusi (${PROMPT_MAX_MIN} menit) tercapai. Kirim "lanjutkan" untuk meneruskan pekerjaan.`;
-      resolve({ status: 'ERROR', timedOut, response: msg, conversation_id: r.conversation_id, error: `timeout:${timedOut}`, limitDetected: lim, raw_output: raw });
-      return;
+      return { status: 'ERROR', timedOut, response: msg, conversation_id: r.conversation_id, error: `timeout:${timedOut}`, limitDetected: lim, raw_output: raw };
     }
-    if (r.status === 'ERROR' && !r.response) r.response = out.trim().slice(-2000) || '(tidak ada output)';
-    resolve({ ...r, limitDetected: lim, raw_output: raw });
-  });
+    if (r.status !== 'SUCCESS' || entry.worker?.isDead()) {
+      closeWarmSession(slug, { killContainer: r.status !== 'SUCCESS', immediate: true });
+      if (r.status === 'ERROR' && !r.response) {
+        r.response = (r.stderr || '').trim().slice(-2000) || '(tidak ada output)';
+      }
+      return { ...r, limitDetected: lim, raw_output: raw };
+    }
+
+    // Sukses! Pertahankan proses `agy acp` tetap hidup & hangat untuk pesan berikutnya di obrolan ini
+    touchSandbox(slug);
+    armWarmIdleTimer(slug, entry);
+    return { ...r, limitDetected: null, raw_output: raw };
+  }
+
+  return { status: 'ERROR', response: 'Gagal menyiapkan sesi Antigravity.', error: 'retry_exhausted' };
 }
 
 // Pilih mode sesuai AGY_MODE (acp default, print cadangan)
@@ -502,6 +775,8 @@ function loginCleanup(restoreOld) {
 export async function startLogin() {
   if (loginState) return { ok: false, error: 'Masih ada proses login berjalan.', ...getLoginState() };
   const hadOld = hasAnyToken();
+  authGeneration++;
+  closeAllWarmSessions({ immediate: true });
   authBackupAndRemove();
   let proc;
   try {
@@ -534,10 +809,16 @@ export async function startLogin() {
     if (loginState !== st) return;
     const email = whoamiEmail();
     if (email) {
+      authGeneration++;
       loginCleanup(false);
       authDropBackups();
+      closeAllWarmSessions({ immediate: true });
       lastLoginResult = { status: 'success', email };
+      for (const fn of loginSuccessHooks) {
+        try { fn(email); } catch {}
+      }
     } else if (!st.url && Date.now() - st.started > 30000) {
+      authGeneration++;
       loginCleanup(true);
       lastLoginResult = { status: 'failed', error: 'Gagal mengambil link login. Coba lagi.', raw: stripAnsi(out).slice(-800) };
     }
@@ -545,6 +826,7 @@ export async function startLogin() {
   st.started = Date.now();
   st.timeout = setTimeout(() => {
     if (loginState !== st) return;
+    authGeneration++;
     loginCleanup(true);
     lastLoginResult = { status: 'timeout', error: 'Waktu login habis (5 menit). Akun lama tetap dipakai.' };
   }, 5 * 60 * 1000);
@@ -559,6 +841,7 @@ export function submitLoginCode(code) {
 }
 export function cancelLogin() {
   if (!loginState) return { ok: false, error: 'Tidak ada proses login.' };
+  authGeneration++;
   loginCleanup(true);
   lastLoginResult = { status: 'cancelled' };
   return { ok: true };
@@ -567,6 +850,8 @@ export function logout() {
   if (loginState) return { ok: false, error: 'Selesaikan/batalkan proses login dulu.' };
   const email = whoamiEmail();
   if (!email) return { ok: false, error: 'Memang belum login.' };
+  authGeneration++;
+  closeAllWarmSessions({ immediate: true });
   authBackupAndRemove();
   return { ok: true, email };
 }

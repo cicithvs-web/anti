@@ -9,7 +9,7 @@ const RECORD_CMD = /^\/(record|voice)$/i;
 
 export default function ChatInput({
   isNewChat, modelName, attachments, attachError, onClearAttachError,
-  onRemoveAttachment, onPreviewAttachment, onSend, onStop, onOpenAttach, onOpenModel, disabled,
+  onRemoveAttachment, onPreviewAttachment, onSend, onStop, onOpenAttach, onOpenModel, onPrepare, disabled,
 }) {
   const [text, setText] = useState('');
   const [focused, setFocused] = useState(false);
@@ -198,9 +198,14 @@ export default function ChatInput({
           rows={1}
           placeholder={mic.error || (mic.recording ? 'Mendengarkan… (tap mic untuk berhenti)' : 'Tanya apa saja...')}
           value={text}
-          onFocus={() => { setFocused(true); setExpanded(true); }}
+          onFocus={() => { setFocused(true); setExpanded(true); onPrepare?.('focus'); }}
           onBlur={handleBlur}
-          onChange={(e) => { setText(e.target.value); autoResize(); }}
+          onChange={(e) => {
+            const val = e.target.value;
+            setText(val);
+            autoResize();
+            if (val.trim()) onPrepare?.('type');
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
           }}

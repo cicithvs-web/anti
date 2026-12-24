@@ -27,7 +27,7 @@ if [ -d /opt/shared ] && [ "$subcmd" = "install" ]; then
   ' || true
 
   set +e
-  "$REAL_BIN" -o APT::Keep-Downloaded-Packages=true "$@"
+  "$REAL_BIN" -o APT::Keep-Downloaded-Packages=true -o DPkg::Post-Invoke::="" "$@"
   rc=$?
   set -e
 
@@ -40,12 +40,13 @@ if [ -d /opt/shared ] && [ "$subcmd" = "install" ]; then
           cp -p "$f" "/opt/shared/apt/deb-pool/$base.$$" && mv -f "/opt/shared/apt/deb-pool/$base.$$" "/opt/shared/apt/deb-pool/$base"
         fi
       done
-      touch /opt/shared/apt/extra-packages.txt
       for p in "$@"; do
         case "$p" in
           /*.deb|./*.deb|../*.deb|*/*) ;;
           [a-zA-Z0-9]*)
-            grep -qxF "$p" /opt/shared/apt/extra-packages.txt 2>/dev/null || echo "$p" >> /opt/shared/apt/extra-packages.txt
+            if ! grep -qxF "$p" /opt/shared/apt/extra-packages.txt 2>/dev/null; then
+              echo "$p" >> /opt/shared/apt/extra-packages.txt
+            fi
             ;;
         esac
       done

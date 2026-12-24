@@ -74,6 +74,7 @@ export const getSessionWorkspace = (slug) => {
 const FALLBACK_IMAGE = `${SANDBOX_IMAGE.replace(/:[^/:]*$/, '')}:fallback`;
 
 let imagePromise = null; // dedupe: banyak request bersamaan → hanya 1 build
+let verifiedImageName = null; // cache in-memory supaya tidak spawn `docker image inspect` di setiap chat baru
 
 /**
  * Memastikan image sandbox tersedia dan mengembalikan NAMA image yang harus dipakai.
@@ -81,8 +82,14 @@ let imagePromise = null; // dedupe: banyak request bersamaan → hanya 1 build
  * build gagal → fallback ubuntu:24.04 (tag :fallback, agy dipasang saat container dibuat).
  */
 export function ensureSandboxImage() {
+  if (verifiedImageName) return Promise.resolve(verifiedImageName);
   if (!imagePromise) {
-    imagePromise = buildImageIfNeeded().finally(() => { imagePromise = null; });
+    imagePromise = buildImageIfNeeded()
+      .then((img) => {
+        if (img === SANDBOX_IMAGE) verifiedImageName = img;
+        return img;
+      })
+      .finally(() => { imagePromise = null; });
   }
   return imagePromise;
 }
@@ -169,6 +176,30 @@ export function ensureSandbox(slug) {
 
 const syncedAptMtime = new Map(); // containerName -> mtimeMs terakhir sync-shared-apt
 const linkedSharedAgy = new Set(); // containerName yang sudah dipastikan symlink agy -> /opt/shared/bin/agy
+const knownRunning = new Map(); // containerName -> timestamp terakhir terverifikasi running (hindari docker inspect berulang)
+const KNOWN_RUNNING_TTL_MS = 15_000;
+const SYNC_SHARED_APT_ENABLED = process.env.AGY_SYNC_SHARED_APT === '1';
+const stopHooks = new Set();
+
+export function onSandboxStop(fn) {
+  if (typeof fn === 'function') stopHooks.add(fn);
+  return () => stopHooks.delete(fn);
+}
+
+function notifySandboxStop(slug) {
+  for (const fn of stopHooks) {
+    try { fn(slug); } catch {}
+  }
+}
+
+function hasSharedAgyOnHost() {
+  try {
+    const st = fs.statSync(path.join(SHARED_PACKAGES_DIR, 'bin', 'agy'));
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+}
 
 async function ensureSharedAgyLink(containerName) {
   if (linkedSharedAgy.has(containerName)) return;
@@ -181,6 +212,7 @@ async function ensureSharedAgyLink(containerName) {
 }
 
 async function syncExtraAptPackagesIfNeeded(containerName) {
+  if (!SYNC_SHARED_APT_ENABLED) return;
   const extraFile = path.join(SHARED_PACKAGES_DIR, 'apt', 'extra-packages.txt');
   let st;
   try { st = fs.statSync(extraFile); } catch { return; }
@@ -202,6 +234,11 @@ async function ensureSandboxOnce(slug) {
   fs.mkdirSync(GEMINI_DATA_DIR, { recursive: true });
   ensureSharedDirs();
 
+  const lastOk = knownRunning.get(containerName) || 0;
+  if (lastOk && Date.now() - lastOk < KNOWN_RUNNING_TTL_MS && linkedSharedAgy.has(containerName)) {
+    return containerName;
+  }
+
   try {
     const { stdout } = await execFileP(
       'docker',
@@ -212,19 +249,24 @@ async function ensureSandboxOnce(slug) {
     if (schemaVer !== SANDBOX_SCHEMA_VERSION) {
       // Migrasi mulus container skema lama ke skema v2 (/opt/shared + Golden Base Image)
       console.log(`[Sandbox] Migrasi ${containerName} ke skema v${SANDBOX_SCHEMA_VERSION}...`);
+      notifySandboxStop(safe);
+      knownRunning.delete(containerName);
       await execFileP('docker', ['rm', '-f', containerName], { stdio: ['pipe', 'pipe', 'pipe'] });
       throw new Error('recreate-v2');
     }
     if (runningStr !== 'true') {
+      notifySandboxStop(safe);
       await execFileP('docker', ['start', containerName], { stdio: ['pipe', 'pipe', 'pipe'] });
     }
     await ensureSharedAgyLink(containerName);
-    await syncExtraAptPackagesIfNeeded(containerName);
+    knownRunning.set(containerName, Date.now());
+    if (SYNC_SHARED_APT_ENABLED) syncExtraAptPackagesIfNeeded(containerName).catch(() => {});
     return containerName;
   } catch {
     const image = await ensureSandboxImage();
     syncedAptMtime.delete(containerName);
     linkedSharedAgy.delete(containerName);
+    knownRunning.delete(containerName);
     try { fs.mkdirSync(KIRO_STATE_DIR, { recursive: true }); } catch {}
     try { fs.mkdirSync(KIRO_DATA_DIR, { recursive: true }); } catch {}
     const kiroMounts = [];
@@ -237,6 +279,7 @@ async function ensureSandboxOnce(slug) {
     if (fs.existsSync(KIRO_DATA_DIR)) {
       kiroMounts.push('-v', `${KIRO_DATA_DIR}:/root/.local/share/kiro-cli`);
     }
+    const initCmd = 'if [ -x /opt/shared/bin/agy ]; then mkdir -p /root/.local/bin && ln -sf /opt/shared/bin/agy /root/.local/bin/agy; fi; exec tail -f /dev/null';
     await execFileP('docker', ['run', '-d',
       '--init',
       '--name', containerName,
@@ -251,10 +294,16 @@ async function ensureSandboxOnce(slug) {
       '-v', `${SHARED_PACKAGES_DIR}:/opt/shared`,
       ...kiroMounts,
       '-w', SANDBOX_HOME,
-      image, 'tail', '-f', '/dev/null',
+      image, 'sh', '-c', initCmd,
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
-    await ensureAntigravity(containerName);
-    await syncExtraAptPackagesIfNeeded(containerName);
+    if (hasSharedAgyOnHost() && image === SANDBOX_IMAGE) {
+      linkedSharedAgy.add(containerName);
+    } else {
+      await ensureAntigravity(containerName);
+      linkedSharedAgy.add(containerName);
+    }
+    knownRunning.set(containerName, Date.now());
+    if (SYNC_SHARED_APT_ENABLED) syncExtraAptPackagesIfNeeded(containerName).catch(() => {});
     return containerName;
   }
 }
@@ -361,11 +410,15 @@ export function killKiro(slug) {
 
 export async function resetSandbox(slug) {
   const safe = slugSafe(slug);
+  const containerName = getSafeContainerName(safe);
+  notifySandboxStop(safe);
   lastUsed.delete(safe);
+  knownRunning.delete(containerName);
+  linkedSharedAgy.delete(containerName);
   if (sandboxPending.has(safe)) {
     try { await sandboxPending.get(safe); } catch {}
   }
-  try { await execFileP('docker', ['rm', '-f', getSafeContainerName(safe)], { stdio: ['pipe', 'pipe', 'pipe'] }); return true; }
+  try { await execFileP('docker', ['rm', '-f', containerName], { stdio: ['pipe', 'pipe', 'pipe'] }); return true; }
   catch { return false; }
 }
 
@@ -395,7 +448,9 @@ export function startIdleReaper({ idleMs, intervalMs = 5 * 60 * 1000, isBusy } =
       if (isBusy?.(slug)) { lastUsed.set(slug, now); continue; }
       if (now - lastUsed.get(slug) < idleMs) continue;
       if (sandboxPending.has(slug)) continue;
+      notifySandboxStop(slug);
       lastUsed.delete(slug);
+      knownRunning.delete(name);
       console.log(`[Sandbox Reaper] stop ${name} (idle > ${Math.round(idleMs / 60000)} mnt)`);
       execFileP('docker', ['stop', '-t', '3', name], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 60_000 }).catch(() => {});
     }
@@ -443,9 +498,12 @@ export async function listSandboxes() {
 /** Tidurkan (docker stop) 1 container sandbox tanpa menghapus chat/workspace. */
 export async function stopSandbox(slug) {
   const safe = slugSafe(slug);
+  const containerName = getSafeContainerName(safe);
+  notifySandboxStop(safe);
   lastUsed.delete(safe);
+  knownRunning.delete(containerName);
   try {
-    await execFileP('docker', ['stop', '-t', '3', getSafeContainerName(safe)], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 });
+    await execFileP('docker', ['stop', '-t', '3', containerName], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 30_000 });
     return true;
   } catch {
     return false;

@@ -15,6 +15,7 @@ import { FileCard, ImageThumb, keyOf } from './AttachmentTray.jsx';
 import ImageLightbox from './ImageLightbox.jsx';
 
 const InTableContext = createContext(false);
+const InlineProseContext = createContext(false);
 const VIDEO_RE = /\.(?:mp4|webm|mov|m4v|ogv)$/i;
 const AUDIO_RE = /\.(?:mp3|wav|ogg|m4a|aac|flac)$/i;
 const PDF_RE = /\.pdf$/i;
@@ -80,6 +81,42 @@ function AlertBlockquote({ children, ...props }) {
   );
 }
 
+// Deteksi apakah paragraf / item list berisi teks kalimat di sekitar link file
+// (mis. "Pastikan isi [schema.sql](schema.sql) sudah dijalankan") agar dirender sebagai chip inline ringkas,
+// sedangkan jika berdiri sendiri (mis. "- [hasil.zip](hasil.zip)") tetap tampil sebagai kartu file penuh.
+function hasSurroundingProse(children) {
+  const arr = Children.toArray(children).filter((c) => {
+    if (typeof c === 'string') return Boolean(c.trim());
+    if (isValidElement(c)) {
+      const tag = c.type || c.props?.node?.tagName;
+      if (tag === 'ul' || tag === 'ol') return false;
+    }
+    return true;
+  });
+  if (arr.length <= 1) return false;
+  return arr.some((c) => {
+    if (typeof c === 'string') {
+      // Abaikan tanda hubung/titik dua pemisah tunggal pendek jika hanya daftar file
+      return c.trim().length > 2;
+    }
+    if (isValidElement(c)) {
+      const href = c.props?.href || c.props?.node?.properties?.href;
+      if (href && resolveLocalFilename(String(href))) return false;
+      return true;
+    }
+    return false;
+  });
+}
+
+function isCheckboxElement(el) {
+  if (!isValidElement(el)) return false;
+  if (el.type === 'input' || el.props?.node?.tagName === 'input') {
+    const t = el.props?.type || el.props?.node?.properties?.type;
+    return t === 'checkbox';
+  }
+  return false;
+}
+
 // Link file:// (path lokal server) nggak bisa dibuka di HP -> tampilkan sebagai teks biasa
 const baseMdComponents = {
   table: ({ children }) => (
@@ -88,6 +125,60 @@ const baseMdComponents = {
     </InTableContext.Provider>
   ),
   blockquote: AlertBlockquote,
+  li: ({ className, children }) => {
+    const cls = String(className || '');
+    const isTask = cls.split(/\s+/).includes('task-list-item');
+    if (!isTask) {
+      const inlineProse = hasSurroundingProse(children);
+      return (
+        <li className={className}>
+          <InlineProseContext.Provider value={inlineProse}>{children}</InlineProseContext.Provider>
+        </li>
+      );
+    }
+
+    // Pisahkan <input type="checkbox"> di kolom kiri dan bungkus seluruh isi kanan dalam .task-list-body
+    // supaya teks tebal, inline `code`, file chip, dan sub-list 1. 2. 3. tidak pernah terjepit jadi kolom flex horizontal!
+    const arr = Children.toArray(children);
+    let checkbox = null;
+    const body = [];
+
+    for (let i = 0; i < arr.length; i++) {
+      const ch = arr[i];
+      if (!checkbox && isCheckboxElement(ch)) {
+        checkbox = ch;
+        continue;
+      }
+      // Loose task list: remark-gfm menaruh <input type="checkbox"> di awal <p> pertama
+      if (!checkbox && i === 0 && isValidElement(ch) && (ch.type === 'p' || ch.props?.node?.tagName === 'p')) {
+        const pKids = Children.toArray(ch.props?.children);
+        const idx = pKids.findIndex((k) => !(typeof k === 'string' && !k.trim()));
+        if (idx >= 0 && isCheckboxElement(pKids[idx])) {
+          checkbox = pKids[idx];
+          const rest = pKids.slice(idx + 1);
+          if (rest.length && typeof rest[0] === 'string') rest[0] = rest[0].replace(/^\s+/, '');
+          body.push(<p key="task-p0">{rest}</p>);
+          continue;
+        }
+      }
+      if (checkbox && body.length === 0 && typeof ch === 'string') {
+        const trimmed = ch.replace(/^\s+/, '');
+        if (trimmed) body.push(trimmed);
+        continue;
+      }
+      body.push(ch);
+    }
+
+    const inlineProse = hasSurroundingProse(body);
+    return (
+      <li className={cls}>
+        {checkbox}
+        <div className="task-list-body">
+          <InlineProseContext.Provider value={inlineProse}>{body}</InlineProseContext.Provider>
+        </div>
+      </li>
+    );
+  },
   p: ({ children }) => {
     const arr = Children.toArray(children).filter(c => !(typeof c === 'string' && !c.trim()));
     const allImages = arr.length >= 2 && arr.every(c => {
@@ -99,7 +190,12 @@ const baseMdComponents = {
       return !(local && (VIDEO_RE.test(local) || AUDIO_RE.test(local) || PDF_RE.test(local)));
     });
     if (allImages) return <div className="md-image-grid">{arr}</div>;
-    return <p>{children}</p>;
+    const inlineProse = hasSurroundingProse(children);
+    return (
+      <p>
+        <InlineProseContext.Provider value={inlineProse}>{children}</InlineProseContext.Provider>
+      </p>
+    );
   },
 };
 
@@ -194,6 +290,8 @@ function ChatImage({ src, alt, chatId, gallery, onOpenMedia }) {
 
 function ChatFileCard({ filename, chatId, onPreviewFile, onOpenMedia }) {
   const inTable = useContext(InTableContext);
+  const inInlineProse = useContext(InlineProseContext);
+  const compactChip = inTable || inInlineProse;
   const extension = filename.split('.').pop()?.toUpperCase() || 'FILE';
   const isZip = extension === 'ZIP';
   const url = chatFileUrl(chatId, filename);
@@ -208,13 +306,29 @@ function ChatFileCard({ filename, chatId, onPreviewFile, onOpenMedia }) {
     }
   };
 
-  // Di dalam tabel: chip 1 baris klik langsung buka pratinjau (atau unduh jika file biner)
-  if (inTable && canPreview) {
+  // Di dalam tabel atau nyelip di tengah kalimat: chip 1 baris ringkas agar kalimat/kolom tidak rusak
+  if (compactChip) {
+    if (canPreview) {
+      return (
+        <button type="button" className="md-file-card md-file-chip" onClick={openPreview} aria-label={`Pratinjau ${filename}`}>
+          <span className="md-file-card-icon"><File size={16} /></span>
+          <span className="md-file-card-info"><strong>{filename}</strong><small>{extension}</small></span>
+        </button>
+      );
+    }
     return (
-      <button type="button" className="md-file-card" onClick={openPreview} aria-label={`Pratinjau ${filename}`}>
-        <span className="md-file-card-icon"><File size={22} /></span>
+      <a
+        className="md-file-card md-file-chip"
+        href={url}
+        download={filename}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`Unduh ${filename}`}
+      >
+        <span className="md-file-card-icon">{isZip ? <Archive size={16} /> : <File size={16} />}</span>
         <span className="md-file-card-info"><strong>{filename}</strong><small>{extension}</small></span>
-      </button>
+        <span className="md-file-card-action"><Download size={14} /></span>
+      </a>
     );
   }
 

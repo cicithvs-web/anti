@@ -593,32 +593,42 @@ app.get('/api/models', async (req, res) => {
     });
   }
 
+function warmAgyModelsCache(targetEmail) {
+  const email = targetEmail || agy.whoamiEmail() || null;
+  if (!email) return Promise.resolve([]);
+  if (!modelsCache.pending || modelsCache.email !== email) {
+    const prevModels = modelsCache.email === email && Array.isArray(modelsCache.models)
+      ? modelsCache.models : null;
+    const prevAt = modelsCache.email === email ? modelsCache.at : 0;
+    modelsCache.email = email;
+    modelsCache.pending = agy.listModels()
+      .then((list) => {
+        if (Array.isArray(list) && list.length > 0) {
+          modelsCache = { email, at: Date.now(), models: list, pending: null };
+        } else {
+          modelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+        }
+        return modelsCache.models;
+      })
+      .catch(() => {
+        modelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
+        return modelsCache.models;
+      });
+  }
+  return modelsCache.pending;
+}
+
+// Otomatis pre-warm daftar model & auth agy begitu login / ganti akun berhasil (dan saat server menyala)
+agy.onLoginSuccess((email) => { warmAgyModelsCache(email).catch(() => {}); });
+if (agy.whoamiEmail()) { setTimeout(() => warmAgyModelsCache().catch(() => {}), 800).unref?.(); }
+
   const email = agy.whoamiEmail() || null;
   const fresh = modelsCache.email === email
     && Array.isArray(modelsCache.models) && modelsCache.models.length > 0
     && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS;
 
   if (force || !fresh) {
-    if (!modelsCache.pending || modelsCache.email !== email) {
-      const prevModels = modelsCache.email === email && Array.isArray(modelsCache.models)
-        ? modelsCache.models : null;
-      const prevAt = modelsCache.email === email ? modelsCache.at : 0;
-      modelsCache.email = email;
-      modelsCache.pending = agy.listModels()
-        .then((list) => {
-          if (Array.isArray(list) && list.length > 0) {
-            modelsCache = { email, at: Date.now(), models: list, pending: null };
-          } else {
-            modelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
-          }
-          return modelsCache.models;
-        })
-        .catch(() => {
-          modelsCache = { email, at: prevAt, models: prevModels || [], pending: null };
-          return modelsCache.models;
-        });
-    }
-    const list = await modelsCache.pending;
+    const list = await warmAgyModelsCache(email);
     return res.json({
       ok: true,
       provider: 'agy',
@@ -976,6 +986,7 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
     }
 
     const files = persistUploads(chatId, req.files);
+    agy.clearDraftMarker(slug);
     agy.topicDir(slug);
     const st = agy.readState(slug);
     st.provider = effectiveProvider;
@@ -1015,10 +1026,28 @@ app.get('/api/chat/stream', (req, res) => {
   pipeJob(job, parseInt(req.query.since, 10) || 0, req, res);
 });
 
+// Pre-warm container + sesi `agy acp` di latar belakang saat user membuka chat, baru ganti akun, atau mulai mengetik chat baru
+app.post('/api/chat/prewarm', (req, res) => {
+  const { chatId, provider: reqProvider, model, isDraft = false } = req.body || {};
+  const prov = normalizeProvider(String(reqProvider || 'agy').toLowerCase());
+  const slug = agy.slugify(chatId || '');
+  if (prov !== 'agy' || !slug || slug === 'default' || jobs.isJobRunning(slug)) {
+    return res.json({ ok: true, skipped: true });
+  }
+  const candidateModel = typeof model === 'string' && model.trim() ? model.trim() : undefined;
+  if (candidateModel && !isAdmin(req) && modelLocks.isModelLocked('agy', candidateModel)) {
+    return res.json({ ok: true, skipped: true });
+  }
+  agy.prewarmAgyChat(slug, { model: candidateModel, isDraft: Boolean(isDraft) }).catch(() => {});
+  res.json({ ok: true });
+});
+
 // Hentikan proses agy chat ini (eksplisit — tidak lagi bergantung pada putusnya koneksi)
 app.post('/api/chat/stop', (req, res) => {
   const slug = agy.slugify(req.body?.chatId || 'default');
-  res.json({ ok: true, stopped: jobs.stopJob(slug) });
+  const stopped = jobs.stopJob(slug);
+  agy.closeWarmSession(slug, { killContainer: true, immediate: true });
+  res.json({ ok: true, stopped });
 });
 
 // Jawab popup pertanyaan AI (ask_question, mode acp).
@@ -1052,6 +1081,7 @@ app.delete('/api/chats/:chatId', async (req, res) => {
   }
 
   jobs.deleteJob(slug);
+  agy.closeWarmSession(slug, { immediate: true });
   const removed = await agySandbox.resetSandbox(slug);
   const dir = path.resolve(agy.BASE, slug);
   let deletedDir = false;
@@ -1069,6 +1099,7 @@ app.delete('/api/chats/:chatId', async (req, res) => {
 // reset percakapan 1 chat (hapus conversation_id / kiro_session_id / api_session_id & riwayat internal lama)
 app.post('/api/chat/reset', async (req, res) => {
   const slug = agy.slugify(req.body?.chatId || 'default');
+  agy.closeWarmSession(slug, { immediate: true });
   const st = agy.readState(slug);
   const prevId = st.conversation_id;
   const prevKiroId = st.kiro_session_id;
@@ -1252,7 +1283,7 @@ app.get('/api/admin/chats', requireAdmin, async (req, res) => {
   const slugs = new Set();
   try {
     for (const entry of fs.readdirSync(agy.BASE, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name !== 'default' && !entry.name.startsWith('.')) {
+      if (entry.isDirectory() && entry.name !== 'default' && !entry.name.startsWith('.') && !agy.isDraftSessionDir(entry.name)) {
         slugs.add(entry.name);
       }
     }
@@ -1442,7 +1473,7 @@ app.post('/api/library', (req, res) => {
     try {
       const entries = fs.readdirSync(agy.BASE, { withFileTypes: true });
       for (const ent of entries) {
-        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'default') continue;
+        if (!ent.isDirectory() || ent.name.startsWith('.') || ent.name === 'default' || agy.isDraftSessionDir(ent.name)) continue;
         const sessionDir = path.join(agy.BASE, ent.name);
         const sum = summarizeSession(ent.name, sessionDir, BRAIN_DIR, {
           kiroSessionMtimeMs: kiro.kiroSessionMtimeMs,

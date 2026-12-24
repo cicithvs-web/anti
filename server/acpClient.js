@@ -422,245 +422,405 @@ export function buildElicitationAnswer(question, answers = {}) {
  *         onQuestion(question) → Promise<{action, content?}>, signal, log }
  * Resolve: { status: 'SUCCESS'|'ERROR'|'CANCELLED', response, conversation_id, usage, stopReason?, error? }
  */
-export function runAcpTurn(proc, opts) {
-  const { cwd, text, model, conversationId, brainDir, onQuestion, onActivity, signal } = opts;
-  const onEvent = (ev) => { try { opts.onEvent?.(ev); } catch {} };
-  const log = opts.log || (() => {});
+const MAX_RAW_STDERR = 256 * 1024;
+const FALLBACK_VALID_MODEL = 'gemini-4-neon-high';
 
-  return new Promise((resolve) => {
-    let nextId = 0, buf = '', settled = false, sessionId = null, prompting = false;
-    let response = '', lastKind = null, thoughtId = null, thoughtSeq = 0;
-    let sawAsyncTool = false, inQuestion = false, lastUpdateAt = Date.now(), bgTimer = null;
-    const pending = new Map();      // id request kita → { res, rej }
-    const tools = new Map();        // toolCallId → state gabungan + waktu mulai
+/**
+ * Buat worker ACP persisten di atas 1 proses `agy acp` yang hidup lintas-giliran.
+ * Memisahkan transport JSON-RPC (initialize, sessionId, currentModel) dari state per-giliran
+ * sehingga giliran ke-2 dst (atau giliran ke-1 yang sudah di-prewarm) berjalan 0ms tanpa cold-boot.
+ */
+export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
+  let nextId = 0;
+  let buf = '';
+  let dead = false;
+  let closeCode = null;
+  let closeError = null;
+  let initialized = false;
+  let sessionId = null;
+  let currentModel = null;
+  let hasRunAnyTurn = false;
+  let turnStderr = '';
+  let activeTurn = null;
+  let opChain = Promise.resolve();
+  const pending = new Map();
 
-    // Cegah uncaught EPIPE jika proses agy sudah mati saat menulis session/cancel atau request
-    proc.stdin?.on('error', () => {});
-    const write = (m) => {
-      if (!proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
-      try { proc.stdin.write(JSON.stringify(m) + '\n'); } catch {}
-    };
-    const clearBgTimer = () => { if (bgTimer) { clearInterval(bgTimer); bgTimer = null; } };
-    const onSignalAbort = () => {
-      if (!settled && sessionId) write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
-    };
-    const finish = (r) => {
-      if (settled) return;
-      settled = true;
-      clearBgTimer();
-      signal?.removeEventListener('abort', onSignalAbort);
-      for (const p of pending.values()) p.rej(new Error('ACP ditutup'));
-      pending.clear();
-      resolve(r);
-    };
-    const request = (method, params) => new Promise((res, rej) => {
-      if (settled) { rej(new Error('ACP ditutup')); return; }
-      const id = ++nextId;
-      pending.set(id, { res, rej });
-      write({ jsonrpc: '2.0', id, method, params });
-    });
-    const reply = (id, result) => write({ jsonrpc: '2.0', id, result });
-    const replyError = (id, code, message) => write({ jsonrpc: '2.0', id, error: { code, message } });
+  proc.stdin?.on('error', () => {});
+  proc.stderr?.on('data', (d) => {
+    turnStderr += d.toString();
+    if (turnStderr.length > MAX_RAW_STDERR) turnStderr = turnStderr.slice(-MAX_RAW_STDERR);
+    try { activeTurn?.onIo?.(); } catch {}
+  });
 
-    const hasRunningTools = () => {
-      for (const t of tools.values()) {
-        if (isDaemonTool(t)) continue;
-        if (t.status !== 'completed' && t.status !== 'failed') return true;
-      }
-      return false;
-    };
+  const write = (m) => {
+    if (dead || !proc.stdin || proc.stdin.destroyed || !proc.stdin.writable) return;
+    try { proc.stdin.write(JSON.stringify(m) + '\n'); } catch {}
+  };
+  const reply = (id, result) => write({ jsonrpc: '2.0', id, result });
+  const replyError = (id, code, message) => write({ jsonrpc: '2.0', id, error: { code, message } });
 
-    // ---- request dari agent ke kita ----
-    async function handleServerRequest(m) {
-      if (m.method === 'elicitation/create') {
-        if (!onQuestion || m.params?.mode === 'url') { reply(m.id, { action: 'decline' }); return; }
-        inQuestion = true;
-        lastUpdateAt = Date.now();
-        let ans;
-        try { ans = await onQuestion(parseElicitation(m.params)); }
-        catch (e) { log(`onQuestion error: ${e.message}`); }
-        finally { inQuestion = false; lastUpdateAt = Date.now(); }
-        reply(m.id, ans && ans.action ? ans : { action: 'decline' });
-        return;
-      }
-      if (m.method === 'session/request_permission') {
-        // Mestinya tidak muncul karena --dangerously-skip-permissions; kalau muncul, izinkan (perilaku sama).
-        const optsList = m.params?.options || [];
-        const opt = optsList.find((o) => /^allow/.test(o.kind || '')) || optsList[0];
-        reply(m.id, opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } });
-        return;
-      }
-      replyError(m.id, -32601, `Method tidak didukung: ${m.method}`);
+  const request = (method, params) => new Promise((res, rej) => {
+    if (dead) {
+      rej(new Error(closeError || `agy acp berhenti (code ${closeCode ?? '?'})`));
+      return;
     }
+    const id = ++nextId;
+    pending.set(id, { res, rej });
+    write({ jsonrpc: '2.0', id, method, params });
+  });
 
-    // ---- notifikasi session/update ----
-    function handleUpdate(u) {
-      if (!u || !prompting) return; // abaikan replay riwayat sebelum prompt dikirim
-      lastUpdateAt = Date.now();
-      switch (u.sessionUpdate) {
-        case 'agent_message_chunk': {
-          const t = u.content?.type === 'text' ? u.content.text : '';
-          if (!t) return;
-          // teks setelah tool/pikiran = paragraf baru (hindari double newline jika agy sudah menyertakannya)
-          const needsSep = lastKind && lastKind !== 'text' && response && !response.endsWith('\n\n') && !t.startsWith('\n');
-          const d = needsSep ? `\n\n${t}` : t;
-          response += d;
-          lastKind = 'text';
-          onEvent({ kind: 'delta', text: d });
-          return;
+  proc.stdout.on('data', (d) => {
+    try { activeTurn?.onIo?.(); } catch {}
+    buf += d.toString();
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let m;
+      try { m = JSON.parse(line); } catch { continue; }
+      if (m.id != null && !m.method) {
+        const p = pending.get(m.id);
+        if (!p) continue;
+        pending.delete(m.id);
+        if (m.error) {
+          const e = new Error(m.error.message || 'ACP error');
+          e.code = m.error.code;
+          e.data = m.error.data;
+          p.rej(e);
+        } else {
+          p.res(m.result || {});
         }
-        case 'agent_thought_chunk': {
-          const t = u.content?.type === 'text' ? u.content.text : '';
-          if (!t) return;
-          if (lastKind !== 'thought') thoughtId = `think-${++thoughtSeq}`;
-          lastKind = 'thought';
-          onEvent({ kind: 'thought', id: thoughtId, text: t });
-          return;
+      } else if (m.method && m.id != null) {
+        if (activeTurn) {
+          activeTurn.handleServerRequest(m).catch((e) => replyError(m.id, -32603, String(e?.message || e)));
+        } else if (m.method === 'session/request_permission') {
+          const optsList = m.params?.options || [];
+          const opt = optsList.find((o) => /^allow/.test(o.kind || '')) || optsList[0];
+          reply(m.id, opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } });
+        } else if (m.method === 'elicitation/create') {
+          reply(m.id, { action: 'decline' });
+        } else {
+          replyError(m.id, -32601, `Method tidak didukung: ${m.method}`);
         }
-        case 'tool_call':
-        case 'tool_call_update': {
-          const id = u.toolCallId;
-          if (!id) return;
-          const prev = tools.get(id) || { startedAt: Date.now() };
-          const t = { ...prev, ...Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined)) };
-          tools.set(id, t);
-          if (ASYNC_TOOLS.has(t.name) && !isDaemonTool(t)) sawAsyncTool = true;
-          lastKind = 'tool';
-          const done = t.status === 'completed' || t.status === 'failed';
-          onEvent({
-            kind: 'tool', id,
-            name: t.name || '',
-            title: t.title || '',
-            params: t.rawInput || t.args || {},
-            status: done ? (t.status === 'failed' ? 'error' : 'done') : 'running',
-            duration: done ? (Date.now() - t.startedAt) / 1000 : null,
-            output: done ? toolOutput(t) : null,
-          });
-          return;
-        }
-        default:
+      } else if (m.method === 'session/update') {
+        activeTurn?.handleUpdate(m.params?.update);
       }
     }
+  });
 
-    // Tunggu sampai semua background task, subagent, dan reactive wakeup selesai.
-    function waitForBackgroundIdle(baseline) {
-      return new Promise((doneWait) => {
-        const tracker = { subFirstSeen: new Map(), subDoneAt: new Map() };
-        let lastMtime = 0;
-        let idleSince = null;
-        const done = () => { clearBgTimer(); doneWait(); };
-        if (signal?.aborted || settled) { done(); return; }
-        signal?.addEventListener('abort', done, { once: true });
+  const markDead = (code, errStr) => {
+    if (dead) return;
+    dead = true;
+    closeCode = code;
+    closeError = errStr || `agy acp berhenti (code ${code ?? '?'})`;
+    const active = activeTurn;
+    for (const p of pending.values()) p.rej(new Error(closeError));
+    pending.clear();
+    active?.onDead(closeError);
+  };
 
-        const check = () => {
-          if (settled || signal?.aborted) { done(); return; }
-          const now = Date.now();
-          if (inQuestion || hasRunningTools()) { idleSince = null; return; }
+  let closedResolve;
+  const closedPromise = new Promise((r) => { closedResolve = r; });
+  proc.on('close', (code) => {
+    markDead(code, null);
+    closedResolve();
+  });
+  proc.on('error', (e) => {
+    markDead(null, String(e?.message || e));
+    closedResolve();
+  });
 
-          const st = inspectBackgroundState(brainDir, sessionId, baseline, now, tracker);
-          if (st.maxMtimeMs > lastMtime) {
-            lastMtime = st.maxMtimeMs;
-            try { onActivity?.(); } catch {}
-          }
-          if (st.busy) { idleSince = null; return; }
-          if (idleSince === null) idleSince = now;
-          if (now - idleSince >= BG_STABILIZE_MS && now - lastUpdateAt >= BG_STABILIZE_MS) done();
+  const enqueue = (fn) => {
+    const p = opChain.then(fn, fn);
+    opChain = p.catch(() => {});
+    return p;
+  };
+
+  async function _prepareSession({ conversationId, model } = {}) {
+    if (dead) throw new Error(closeError || 'ACP worker sudah berhenti');
+    if (!initialized) {
+      await request('initialize', {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
+        clientInfo: { name: 'antigpt', version: '1.0.0' },
+      });
+      initialized = true;
+    }
+
+    if (conversationId) {
+      if (sessionId !== conversationId) {
+        try {
+          await request('session/resume', { sessionId: conversationId, cwd, mcpServers: [] });
+          sessionId = conversationId;
+          currentModel = null;
+        } catch (e) {
+          log(`session/resume ${conversationId} gagal (${e.message}) → buat sesi baru`);
+          if (dead) throw e;
+          sessionId = null;
+          currentModel = null;
+        }
+      }
+    } else if (sessionId && hasRunAnyTurn) {
+      // Sesi direset (conversationId kosong setelah sebelumnya pernah dipakai) → buat sesi baru
+      sessionId = null;
+      currentModel = null;
+    }
+
+    if (!sessionId) {
+      const s = await request('session/new', { cwd, mcpServers: [] });
+      sessionId = s.sessionId;
+      currentModel = null;
+      if (!sessionId) throw new Error('session/new tidak mengembalikan sessionId');
+    }
+
+    if (model && currentModel !== model) {
+      try {
+        await request('session/set_model', { sessionId, modelId: model });
+        currentModel = model;
+      } catch (e) {
+        if (/unknown model id/i.test(String(e?.message || '')) && model !== FALLBACK_VALID_MODEL) {
+          log(`model "${model}" tidak dikenal di versi agy ini → fallback ke ${FALLBACK_VALID_MODEL}`);
+          await request('session/set_model', { sessionId, modelId: FALLBACK_VALID_MODEL });
+          currentModel = FALLBACK_VALID_MODEL;
+        } else {
+          throw new Error(`Model "${model}" tidak bisa dipakai: ${e.message}`);
+        }
+      }
+    }
+
+    return { sessionId, model: currentModel };
+  }
+
+  function prepareSession(opts = {}) {
+    return enqueue(() => _prepareSession(opts));
+  }
+
+  function runTurn({ text, model, conversationId, onEvent: rawOnEvent, onQuestion, onActivity, signal } = {}) {
+    return enqueue(async () => {
+      const onEvent = (ev) => { try { rawOnEvent?.(ev); } catch {} };
+      if (signal?.aborted) {
+        return { status: 'CANCELLED', response: '', conversation_id: conversationId || sessionId, stderr: '' };
+      }
+
+      turnStderr = '';
+      await _prepareSession({ conversationId, model });
+      onEvent({ kind: 'session', id: sessionId });
+      hasRunAnyTurn = true;
+
+      const pre = readTranscript(brainDir, sessionId);
+      const baseline = pre ? pre.steps.length : 0;
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let response = '';
+        let lastKind = null;
+        let thoughtId = null;
+        let thoughtSeq = 0;
+        let sawAsyncTool = false;
+        let inQuestion = false;
+        let lastUpdateAt = Date.now();
+        let bgTimer = null;
+        const tools = new Map();
+
+        const clearBgTimer = () => { if (bgTimer) { clearInterval(bgTimer); bgTimer = null; } };
+        const onSignalAbort = () => {
+          if (!settled && sessionId) write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+        };
+        const finishTurn = (r) => {
+          if (settled) return;
+          settled = true;
+          clearBgTimer();
+          signal?.removeEventListener('abort', onSignalAbort);
+          if (activeTurn === turnCtx) activeTurn = null;
+          resolve({ ...r, stderr: turnStderr });
         };
 
-        bgTimer = setInterval(check, BG_POLL_MS);
-        check();
-      });
-    }
-
-    proc.stdout.on('data', (d) => {
-      buf += d.toString();
-      let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i).trim();
-        buf = buf.slice(i + 1);
-        if (!line) continue;
-        let m;
-        try { m = JSON.parse(line); } catch { continue; }
-        if (m.id != null && !m.method) { // respons atas request kita
-          const p = pending.get(m.id);
-          if (!p) continue;
-          pending.delete(m.id);
-          if (m.error) {
-            const e = new Error(m.error.message || 'ACP error');
-            e.code = m.error.code; e.data = m.error.data;
-            p.rej(e);
-          } else p.res(m.result || {});
-        } else if (m.method && m.id != null) {
-          handleServerRequest(m).catch((e) => replyError(m.id, -32603, String(e?.message || e)));
-        } else if (m.method === 'session/update') {
-          handleUpdate(m.params?.update);
-        }
-      }
-    });
-    proc.on('close', (code) => finish({
-      status: 'ERROR', response: response || '', conversation_id: sessionId,
-      error: `agy acp berhenti (code ${code ?? '?'})`, closed: true,
-    }));
-    proc.on('error', (e) => finish({ status: 'ERROR', response: response || String(e.message || e), conversation_id: sessionId, error: String(e) }));
-    signal?.addEventListener('abort', onSignalAbort, { once: true });
-
-    (async () => {
-      try {
-        await request('initialize', {
-          protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } },
-          clientInfo: { name: 'antigpt', version: '1.0.0' },
-        });
-        if (conversationId) {
-          try {
-            // resume (bukan load): tidak me-replay riwayat percakapan
-            await request('session/resume', { sessionId: conversationId, cwd, mcpServers: [] });
-            sessionId = conversationId;
-          } catch (e) {
-            log(`session/resume ${conversationId} gagal (${e.message}) → buat sesi baru`);
+        const hasRunningTools = () => {
+          for (const t of tools.values()) {
+            if (isDaemonTool(t)) continue;
+            if (t.status !== 'completed' && t.status !== 'failed') return true;
           }
-        }
-        if (!sessionId) {
-          const s = await request('session/new', { cwd, mcpServers: [] });
-          sessionId = s.sessionId;
-          if (!sessionId) throw new Error('session/new tidak mengembalikan sessionId');
-        }
-        onEvent({ kind: 'session', id: sessionId });
-        if (model) {
-          try { await request('session/set_model', { sessionId, modelId: model }); }
-          catch (e) { throw new Error(`Model "${model}" tidak bisa dipakai: ${e.message}`); }
-        }
-        // Catat jumlah baris transkrip sebelum giliran ini dimulai (hanya cek aktivitas giliran ini)
-        const pre = readTranscript(brainDir, sessionId);
-        const baseline = pre ? pre.steps.length : 0;
+          return false;
+        };
 
-        prompting = true;
-        const r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
-
-        // Jika giliran ini meluncurkan subagent atau background task, tunggu sampai benar-benar selesai
-        // sebelum menutup `agy acp` (kalau tidak, subagent seperti image-generator langsung terbunuh).
-        if (r.stopReason !== 'cancelled' && !signal?.aborted && !settled) {
-          const initBg = brainDir
-            ? inspectBackgroundState(brainDir, sessionId, baseline, Date.now(), { subFirstSeen: new Map(), subDoneAt: new Map() })
-            : { busy: false };
-          if (hasRunningTools() || sawAsyncTool || initBg.busy) {
+        async function handleServerRequest(m) {
+          if (m.method === 'elicitation/create') {
+            if (!onQuestion || m.params?.mode === 'url') { reply(m.id, { action: 'decline' }); return; }
+            inQuestion = true;
             lastUpdateAt = Date.now();
-            onEvent({ kind: 'status', text: 'Menunggu proses latar belakang…' });
-            await waitForBackgroundIdle(baseline);
+            let ans;
+            try { ans = await onQuestion(parseElicitation(m.params)); }
+            catch (e) { log(`onQuestion error: ${e.message}`); }
+            finally { inQuestion = false; lastUpdateAt = Date.now(); }
+            reply(m.id, ans && ans.action ? ans : { action: 'decline' });
+            return;
+          }
+          if (m.method === 'session/request_permission') {
+            const optsList = m.params?.options || [];
+            const opt = optsList.find((o) => /^allow/.test(o.kind || '')) || optsList[0];
+            reply(m.id, opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } });
+            return;
+          }
+          replyError(m.id, -32601, `Method tidak didukung: ${m.method}`);
+        }
+
+        function handleUpdate(u) {
+          if (!u || settled) return;
+          lastUpdateAt = Date.now();
+          switch (u.sessionUpdate) {
+            case 'agent_message_chunk': {
+              const t = u.content?.type === 'text' ? u.content.text : '';
+              if (!t) return;
+              const needsSep = lastKind && lastKind !== 'text' && response && !response.endsWith('\n\n') && !t.startsWith('\n');
+              const d = needsSep ? `\n\n${t}` : t;
+              response += d;
+              lastKind = 'text';
+              onEvent({ kind: 'delta', text: d });
+              return;
+            }
+            case 'agent_thought_chunk': {
+              const t = u.content?.type === 'text' ? u.content.text : '';
+              if (!t) return;
+              if (lastKind !== 'thought') thoughtId = `think-${++thoughtSeq}`;
+              lastKind = 'thought';
+              onEvent({ kind: 'thought', id: thoughtId, text: t });
+              return;
+            }
+            case 'tool_call':
+            case 'tool_call_update': {
+              const id = u.toolCallId;
+              if (!id) return;
+              const prev = tools.get(id) || { startedAt: Date.now() };
+              const t = { ...prev, ...Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined)) };
+              tools.set(id, t);
+              if (ASYNC_TOOLS.has(t.name) && !isDaemonTool(t)) sawAsyncTool = true;
+              lastKind = 'tool';
+              const done = t.status === 'completed' || t.status === 'failed';
+              onEvent({
+                kind: 'tool', id,
+                name: t.name || '',
+                title: t.title || '',
+                params: t.rawInput || t.args || {},
+                status: done ? (t.status === 'failed' ? 'error' : 'done') : 'running',
+                duration: done ? (Date.now() - t.startedAt) / 1000 : null,
+                output: done ? toolOutput(t) : null,
+              });
+              return;
+            }
+            default:
           }
         }
 
-        finish({
-          status: (r.stopReason === 'cancelled' || signal?.aborted) ? 'CANCELLED' : 'SUCCESS',
-          stopReason: r.stopReason,
-          response,
-          conversation_id: sessionId,
-          usage: mapUsage(r.usage),
-        });
-      } catch (e) {
-        const detail = e.data ? ` ${typeof e.data === 'string' ? e.data : JSON.stringify(e.data)}` : '';
-        finish({ status: 'ERROR', response: response || `${e.message}${detail}`, conversation_id: sessionId, error: `${e.message}${detail}` });
-      }
-    })();
-  });
+        function waitForBackgroundIdle() {
+          return new Promise((doneWait) => {
+            const tracker = { subFirstSeen: new Map(), subDoneAt: new Map() };
+            let lastMtime = 0;
+            let idleSince = null;
+            const done = () => { clearBgTimer(); doneWait(); };
+            if (signal?.aborted || settled) { done(); return; }
+            signal?.addEventListener('abort', done, { once: true });
+
+            const check = () => {
+              if (settled || signal?.aborted) { done(); return; }
+              const now = Date.now();
+              if (inQuestion || hasRunningTools()) { idleSince = null; return; }
+
+              const st = inspectBackgroundState(brainDir, sessionId, baseline, now, tracker);
+              if (st.maxMtimeMs > lastMtime) {
+                lastMtime = st.maxMtimeMs;
+                try { onActivity?.(); } catch {}
+              }
+              if (st.busy) { idleSince = null; return; }
+              if (idleSince === null) idleSince = now;
+              if (now - idleSince >= BG_STABILIZE_MS && now - lastUpdateAt >= BG_STABILIZE_MS) done();
+            };
+
+            bgTimer = setInterval(check, BG_POLL_MS);
+            check();
+          });
+        }
+
+        const turnCtx = {
+          handleServerRequest,
+          handleUpdate,
+          onIo: () => { try { onActivity?.(); } catch {} },
+          onDead: (errMsg) => finishTurn({
+            status: 'ERROR',
+            response: response || '',
+            conversation_id: sessionId,
+            error: errMsg,
+            closed: true,
+          }),
+        };
+        activeTurn = turnCtx;
+        signal?.addEventListener('abort', onSignalAbort, { once: true });
+
+        (async () => {
+          try {
+            const r = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+
+            if (r.stopReason !== 'cancelled' && !signal?.aborted && !settled) {
+              const initBg = brainDir
+                ? inspectBackgroundState(brainDir, sessionId, baseline, Date.now(), { subFirstSeen: new Map(), subDoneAt: new Map() })
+                : { busy: false };
+              if (hasRunningTools() || sawAsyncTool || initBg.busy) {
+                lastUpdateAt = Date.now();
+                onEvent({ kind: 'status', text: 'Menunggu proses latar belakang…' });
+                await waitForBackgroundIdle();
+              }
+            }
+
+            finishTurn({
+              status: (r.stopReason === 'cancelled' || signal?.aborted) ? 'CANCELLED' : 'SUCCESS',
+              stopReason: r.stopReason,
+              response,
+              conversation_id: sessionId,
+              usage: mapUsage(r.usage),
+            });
+          } catch (e) {
+            const detail = e.data ? ` ${typeof e.data === 'string' ? e.data : JSON.stringify(e.data)}` : '';
+            finishTurn({
+              status: 'ERROR',
+              response: response || `${e.message}${detail}`,
+              conversation_id: sessionId,
+              error: `${e.message}${detail}`,
+            });
+          }
+        })();
+      });
+    });
+  }
+
+  async function close({ forceMs = 3500 } = {}) {
+    if (!dead) {
+      try { proc.stdin?.end(); } catch {}
+      const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, forceMs);
+      t.unref?.();
+      await closedPromise;
+      clearTimeout(t);
+    }
+  }
+
+  function killNow() {
+    markDead(null, 'stopped');
+    try { proc.kill('SIGKILL'); } catch {}
+  }
+
+  return {
+    proc,
+    isDead: () => dead,
+    getSessionId: () => sessionId,
+    getCurrentModel: () => currentModel,
+    hasRunTurn: () => hasRunAnyTurn,
+    prepareSession,
+    runTurn,
+    close,
+    killNow,
+  };
+}
+
+export async function runAcpTurn(proc, opts) {
+  const worker = createAcpWorker(proc, { cwd: opts.cwd, brainDir: opts.brainDir, log: opts.log });
+  return worker.runTurn(opts);
 }

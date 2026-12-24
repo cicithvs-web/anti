@@ -20,7 +20,7 @@ import { installNativeImeBridge } from './utils/nativeIme';
 import { useChats, newId } from './hooks/useChats';
 import {
   apiStatus, authCheck, AUTH_EVENT, startChatStream, resumeChatStream, formatDone,
-  stopChat as apiStopChat, answerQuestion as apiAnswerQuestion, deleteChatOnServer, cachedModels, loadModels,
+  stopChat as apiStopChat, prewarmChat, answerQuestion as apiAnswerQuestion, deleteChatOnServer, cachedModels, loadModels,
   getAdminChats, getAdminChat, updateAdminChat, sleepAdminChat, updateModelLocks, adminLogin,
 } from './services/ai';
 import {
@@ -76,6 +76,8 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'system');
   const [font, setFont] = useState(() => localStorage.getItem('font') || 'Default');
   const abortRef = useRef(new Map()); // chatId -> { controller, isServer }
+  const draftChatIdRef = useRef(null); // pre-allocated ID untuk prewarm obrolan baru saat user mulai mengetik
+  const prewarmKeyRef = useRef('');    // dedupe panggilan prewarm yang identik
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const localChatsRef = useRef(chats);
@@ -491,7 +493,50 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const newChat = () => { setActiveSection('chat'); setActiveId(null); setDrawerOpen(false); };
+  const newChat = () => {
+    draftChatIdRef.current = null;
+    prewarmKeyRef.current = '';
+    setActiveSection('chat');
+    setActiveId(null);
+    setDrawerOpen(false);
+  };
+
+  // Pre-warm container + sesi `agy acp` untuk obrolan aktif (termasuk tepat setelah Ganti Akun selesai)
+  const triggerPrewarm = useCallback((targetId, { isDraft = false, prov = chatProvider, mdl = chatModel } = {}) => {
+    if (!authed || prov !== 'agy' || !account?.loggedIn || !targetId) return;
+    if (abortRef.current.has(targetId)) return;
+    const key = `${account.email || ''}:${targetId}:${mdl || ''}:${isDraft ? '1' : '0'}`;
+    if (prewarmKeyRef.current === key) return;
+    prewarmKeyRef.current = key;
+    prewarmChat({ chatId: targetId, provider: 'agy', model: mdl || '', isDraft });
+  }, [authed, chatProvider, chatModel, account?.loggedIn, account?.email]);
+
+  useEffect(() => {
+    if (!authed || !activeId || chatProvider !== 'agy' || !account?.loggedIn) return;
+    if (active && ((active.messages?.length || 0) > 0 || active.serverChat)) {
+      triggerPrewarm(activeId, { isDraft: false, prov: 'agy', mdl: chatModel });
+    }
+  }, [authed, activeId, active, chatProvider, chatModel, account?.loggedIn, account?.email, triggerPrewarm]);
+
+  // Saat user mulai mengetik / lampirkan file di layar Chat Baru, siapkan sandbox + `agy acp` lebih dulu di background
+  const handlePrepareInput = useCallback((reason) => {
+    if (chatProvider !== 'agy' || !account?.loggedIn) return;
+    if (activeId) {
+      triggerPrewarm(activeId, { isDraft: false, prov: 'agy', mdl: chatModel });
+      return;
+    }
+    if (reason === 'type') {
+      if (!draftChatIdRef.current) draftChatIdRef.current = newId();
+      triggerPrewarm(draftChatIdRef.current, { isDraft: true, prov: 'agy', mdl: chatModel });
+    }
+  }, [activeId, chatProvider, chatModel, account?.loggedIn, triggerPrewarm]);
+
+  useEffect(() => {
+    if (!activeId && attachments.length > 0 && chatProvider === 'agy' && account?.loggedIn) {
+      if (!draftChatIdRef.current) draftChatIdRef.current = newId();
+      triggerPrewarm(draftChatIdRef.current, { isDraft: true, prov: 'agy', mdl: chatModel });
+    }
+  }, [activeId, attachments.length, chatProvider, chatModel, account?.loggedIn, triggerPrewarm]);
 
   // Ikuti job chat di server sampai `done`. Koneksi putus → sambung ulang otomatis (replay dari seq terakhir).
   // open(signal, onEvent) = request pertama (POST mulai job, atau GET resume).
@@ -760,15 +805,17 @@ export default function App() {
     let id = activeId;
     let chatTitle = active?.title || '';
     if (!id) {
+      const preparedId = useProvider === 'agy' ? draftChatIdRef.current : null;
+      draftChatIdRef.current = null;
       chatTitle = (text.replace(/\s+/g, ' ').trim() || files[0]?.name || 'Chat baru').slice(0, 60);
       if (isServer) {
-        id = newId();
+        id = preparedId || newId();
         setAdminChats(cs => [{
           id, title: chatTitle, pinned: false, provider: useProvider, model: useModel, messages: [], updatedAt: Date.now(),
           serverChat: true, loaded: true, jobStatus: 'running', jobDetail: 'Menyiapkan…', jobStartedAt: Date.now(),
         }, ...cs]);
       } else {
-        id = createChat(text || files[0]?.name || 'Chat baru', useModel, useProvider);
+        id = createChat(text || files[0]?.name || 'Chat baru', useModel, useProvider, preparedId);
       }
       setActiveId(id);
     } else if (isServer) {
@@ -971,6 +1018,7 @@ export default function App() {
             onRemoveAttachment={(i) => { setAttachments(a => a.filter((_, j) => j !== i)); setAttachError(''); }}
             onPreviewAttachment={(i) => setPreview(attachments[i])}
             onSend={handleSend} onStop={() => stopChat(activeId)} disabled={loading}
+            onPrepare={handlePrepareInput}
             onOpenAttach={() => setSheet('attach')} onOpenModel={() => setSheet('model')}
           />
         </div>

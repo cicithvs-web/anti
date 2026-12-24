@@ -79,9 +79,9 @@ export function useChats() {
 
   const update = (id, fn) => setChats(cs => cs.map(c => (c.id === id ? fn(c) : c)));
 
-  const createChat = (firstMsg, model, provider = 'agy') => {
+  const createChat = (firstMsg, model, provider = 'agy', customId = null) => {
     const chat = {
-      id: newId(),
+      id: customId || newId(),
       title: firstMsg.slice(0, 40) || 'Chat baru',
       pinned: false,
       provider: provider || 'agy',

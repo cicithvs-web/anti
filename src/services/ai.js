@@ -82,6 +82,8 @@ export async function customApiLogout() {
 }
 export const resetChat = (chatId) => post('/api/chat/reset', { chatId });
 export const stopChat = (chatId) => post('/api/chat/stop', { chatId });
+export const prewarmChat = ({ chatId, provider = 'agy', model = '', isDraft = false }) =>
+  post('/api/chat/prewarm', { chatId, provider, model, isDraft }).catch(() => null);
 export const answerQuestion = ({ chatId, questionId, answers, skip = false }) =>
   post('/api/chat/answer', { chatId, questionId, answers, skip });
 export const deleteChatOnServer = (chatId) =>
