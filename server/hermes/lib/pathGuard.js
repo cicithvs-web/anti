@@ -80,9 +80,20 @@ function workspacePathOrNull(rawPath, sessionId, opts) {
   return res.ok ? res.path : null;
 }
 
+function isSafeWorkspaceFile(hostPath, sessionId, opts) {
+  const res = resolveInWorkspace(hostPath, sessionId, opts);
+  if (!res.ok) return false;
+  try {
+    return fs.statSync(res.path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   isInside,
   realpathOfExistingPrefix,
   resolveInWorkspace,
-  workspacePathOrNull
+  workspacePathOrNull,
+  isSafeWorkspaceFile
 };

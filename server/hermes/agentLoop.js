@@ -1,23 +1,34 @@
 /**
- * server/hermes/agentLoop.js — Mesin eksekusi utama Provider `API` (Hermes × nroz) untuk AntiGPT.
+ * server/hermes/agentLoop.js — Mesin Eksekusi Utama Provider `API` (DeepSeek Harness × Subagent v3 × Multi-Provider Fallback) untuk AntiGPT.
  *
  * Fitur:
- * - Streaming SSE real-time (`thought`, `tool`, `delta`, `status`, `session`) langsung ke ChatView AntiGPT.
- * - Multimodality otomatis untuk gambar upload user di `/home/AntiGPT/project/uploads/*`.
+ * - Streaming SSE real-time (`thought`, `tool`, `delta`, `status`, `session`) dengan kaskade fallback lintas-provider otomatis + Stream Idle Watchdog.
+ * - Replay penuh `reasoning_content` + `reasoning_signature` + `reasoning_details` (Anthropic/DeepSeek/OpenAI/Gemini).
+ * - Strict JSON tool-args validation (`parseToolArgsStrict`), Auto Secret Redaction, & Deferred Tools per sesi.
  * - 6-Layer Anti-Amnesia Memory: SQLite `chat_memory` + `turnTranscript` + `midTurnCompressor` + `compaction` + `autoMemory` + `.memory/` + `knowledge`.
- * - Popup interaktif `ask_user` terhubung langsung ke `QuestionSheet` AntiGPT (`onQuestion`).
- * - Dukungan `AbortSignal` penuh saat user menekan tombol Stop di UI.
+ * - Popup interaktif `ask_user` & PreToolUse Approval Gate terhubung langsung ke `QuestionSheet` AntiGPT (`onQuestion`).
  */
 
 const fs = require("fs");
 const path = require("path");
-const { getConfig, getClient, createChatCompletionWithRetry } = require("./config");
+const {
+  getConfig,
+  getClient,
+  isConfigured,
+  getModelChain,
+  getClientForModel,
+  formatModelLabel,
+  createChatCompletionWithRetry,
+  recordModelSuccess,
+  recordModelFailure
+} = require("./config");
 const { saveMemory, loadSessionHistory } = require("./dbHelper");
 const { maybeCompactHistory } = require("./compaction");
 const { buildMessagesWithSystem } = require("./prompt");
 const { getAllToolDefinitions, executeTool, describeToolCall } = require("./agentTools");
 const { createDoomLoopTracker } = require("./lib/doomLoopGuard");
 const { pruneToolOutputsBatchCacheSafe } = require("./lib/toolOutputPruner");
+const { redactSecrets } = require("./lib/secretRedactor");
 const { createContextTracker } = require("./contextBudget");
 const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./midTurnCompressor");
 const { serializeTurnTranscript } = require("./turnTranscript");
@@ -35,8 +46,15 @@ const { slugifySession } = require("./paths");
 
 const RAW_MAX_ROUNDS = process.env.MAX_TOOL_ROUNDS !== undefined ? Number(process.env.MAX_TOOL_ROUNDS) : 0;
 const MAX_TOOL_ROUNDS = RAW_MAX_ROUNDS > 0 ? RAW_MAX_ROUNDS : Infinity;
+const STREAM_IDLE_TIMEOUT_MS = Number(process.env.STREAM_IDLE_TIMEOUT_MS) || 60_000;
 
 const PARALLEL_SAFE_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "lsp",
+  "job_list",
+  "tool_search",
   "file_read",
   "file_list",
   "code_search",
@@ -50,7 +68,9 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "system_info",
   "check_command_output",
   "extract_document",
-  "vision_analyze"
+  "vision_analyze",
+  "list_agents",
+  "swarm_read"
 ]);
 
 const IMAGE_MIME = {
@@ -60,6 +80,55 @@ const IMAGE_MIME = {
   ".webp": "image/webp",
   ".gif": "image/gif"
 };
+
+/** Memutus SSE stream yang menggantung diam tanpa chunk agar segera failover ke model/provider cadangan. */
+async function* withStreamIdleWatchdog(stream, { idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS, abortController = null } = {}) {
+  if (!stream || typeof stream[Symbol.asyncIterator] !== "function") return;
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    yield* stream;
+    return;
+  }
+  const iterator = stream[Symbol.asyncIterator]();
+  while (true) {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Stream menggantung tanpa chunk selama ${Math.round(idleTimeoutMs / 1000)}s`);
+        err.code = "STREAM_STALL";
+        err.isTransient = true;
+        if (abortController && typeof abortController.abort === "function") {
+          try { abortController.abort(err); } catch (_) {}
+        }
+        reject(err);
+      }, idleTimeoutMs);
+    });
+    let nextRes;
+    try {
+      nextRes = await Promise.race([iterator.next(), timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (nextRes.done) break;
+    yield nextRes.value;
+  }
+}
+
+function parseToolArgsStrict(fnName, rawArgs) {
+  if (rawArgs === undefined || rawArgs === null || rawArgs === "") return { ok: true, args: {} };
+  if (typeof rawArgs === "object") return { ok: true, args: rawArgs };
+  try {
+    const parsed = JSON.parse(String(rawArgs));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: `❌ Argumen tool '${fnName}' harus berupa objek JSON.` };
+    }
+    return { ok: true, args: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `❌ Argumen JSON untuk tool '${fnName}' rusak (${err.message}). Perbaiki format JSON (escape kutip/newline) lalu panggil ulang.`
+    };
+  }
+}
 
 function extractDeltaText(val) {
   if (!val) return "";
@@ -87,19 +156,35 @@ function isFailedResult(output) {
   return s.startsWith("❌") || s.startsWith("⛔") || s.startsWith("⏱");
 }
 
-function traceArgs(name, args) {
-  if (!args || typeof args !== "object") return "";
-  const clip = (v, max = 140) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
-  if (name === "run_command") return clip(args.command, 160);
-  if (name === "file_read" || name === "file_write" || name === "file_edit" || name === "file_list") return clip(args.path, 140);
-  if (name === "code_search") return `${clip(args.query, 80)}${args.path ? ` @ ${clip(args.path, 60)}` : ""}`;
-  return "";
+const TRACE_ARG_KEYS = [
+  "file_path",
+  "path",
+  "workdir",
+  "command",
+  "url",
+  "query",
+  "pattern",
+  "include",
+  "job_id",
+  "agent_id",
+  "name"
+];
+
+function traceArgs(fnArgs) {
+  if (!fnArgs || typeof fnArgs !== "object") return "";
+  const parts = [];
+  for (const key of TRACE_ARG_KEYS) {
+    const val = fnArgs[key];
+    if (val === undefined || val === null || val === "" || typeof val === "object") continue;
+    parts.push(`${key}=${String(val).replace(/\s+/g, " ").slice(0, 120)}`);
+  }
+  return parts.join(", ").slice(0, 200);
 }
 
 function failureDetail(output) {
-  const lines = String(output || "").split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
-  if (lines.length <= 1) return "";
-  return lines.slice(1).join(" | ").replace(/\s+/g, " ").trim().slice(0, 380);
+  const text = String(output || "").trim();
+  if (!text) return "";
+  return text.slice(-380).replace(/\s+/g, " ").trim();
 }
 
 function parseUserAttachmentsBlock(rawPrompt, sessionDir) {
@@ -157,10 +242,10 @@ function parseUserAttachmentsBlock(rawPrompt, sessionDir) {
 
 function classifyUiToolKind(name = "") {
   const n = String(name).toLowerCase();
-  if (/command|process_session|run_code|execute_code_rpc|bash|shell/.test(n)) return "terminal";
-  if (/write|edit|patch|undo/.test(n)) return "edit";
-  if (/read|list|search|intel|extract_document|vision/.test(n)) return "read";
-  if (/web|url|http_request/.test(n)) return "web";
+  if (/^(bash|job_|run_command|check_command|wait_command|process_session|run_code|execute_code_rpc)/.test(n)) return "terminal";
+  if (/^(write|edit|apply_patch|file_write|file_edit|workspace_undo)/.test(n)) return "edit";
+  if (/^(read|glob|grep|lsp|file_read|file_list|code_search|code_intel|extract_document|vision_analyze|tool_search)/.test(n)) return "read";
+  if (/^(web_search|read_url|http_request)/.test(n)) return "web";
   if (/ask_user|question/.test(n)) return "question";
   return "tool";
 }
@@ -176,7 +261,7 @@ function mapContextUsage(tracker, totalPromptTokens, totalCompletionTokens) {
 }
 
 /**
- * Menjalankan 1 giliran penuh Provider `API` dan mengirim event real-time ke `onEvent`.
+ * Menjalankan 1 giliran penuh Provider `API` dengan kaskade Multi-Provider Fallback.
  */
 async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSessionId, onEvent, signal, { onQuestion } = {}) {
   const sessionId = slugifySession(slug || existingApiSessionId || "sesi");
@@ -192,8 +277,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
   }
 
   const cfg = getConfig();
-  const client = getClient();
-  if (!client || !cfg.baseUrl || !cfg.apiKey) {
+  if (!isConfigured()) {
     return {
       status: "ERROR",
       response: "Belum mengatur API Key. Buka menu Akun → bagian API.",
@@ -202,22 +286,37 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
     };
   }
 
-  let activeModel = String(requestedModel || cfg.defaultModel || "gpt-6.1-sol").trim();
+  let activeModelSpec = String(requestedModel || cfg.defaultModel || "gpt-6.1-sol").trim();
+  const initialChain = getModelChain(activeModelSpec);
+  if (initialChain.length > 0 && !getClientForModel(activeModelSpec).client) {
+    activeModelSpec = initialChain[0];
+  }
+  const initialClient = getClientForModel(activeModelSpec, getClient()).client;
+  if (!initialClient) {
+    return {
+      status: "ERROR",
+      response: "Belum ada provider API aktif dengan Base URL & API Key valid. Buka menu Akun → bagian API.",
+      needLogin: true,
+      conversation_id: apiSessionId
+    };
+  }
+
   const { baseDir } = ensureWorkspaceStructure(sessionId);
   emit({ kind: "session", id: apiSessionId });
 
-  // 1. Muat riwayat sebelumnya dari SQLite sebelum menyimpan pesan user baru
+  // 1. Muat riwayat sebelumnya dari SQLite
   const priorHistory = loadSessionHistory(sessionId, 30);
 
   // 2. Parse lampiran & simpan pesan user ke SQLite + raw log
   const { cleanText, attachments, imageParts } = parseUserAttachmentsBlock(rawPrompt, baseDir);
-  const userVisibleText = cleanText || (attachments.length ? `[Lampiran: ${attachments.map((a) => a.name).join(", ")}]` : String(rawPrompt || ""));
+  const userVisibleText =
+    cleanText || (attachments.length ? `[Lampiran: ${attachments.map((a) => a.name).join(", ")}]` : String(rawPrompt || ""));
   const userCreatedAt = Date.now();
   const turnId = String(saveMemory(sessionId, "user", cleanText, null, { attachments, createdAt: userCreatedAt }));
   appendRawLog(sessionId, "user", cleanText, { attachments });
   ingestChatMessage(sessionId, "user", cleanText).catch(() => {});
 
-  // 3. Susun pesan untuk LLM (invarian 1 system message statis + <memory-context> di pesan user terakhir)
+  // 3. Susun pesan cache-safe (1 static system[0] + <memory-context> di user terakhir + auto-activate deferred tools)
   const userMessageForWire =
     imageParts.length > 0
       ? {
@@ -232,7 +331,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
   const currentMessages = buildMessagesWithSystem([...priorHistory, userMessageForWire], sessionId);
   const turnStartIdx = currentMessages.length - 1;
   const originalToolOutputs = new Map();
-  const contextTracker = createContextTracker(activeModel);
+  const contextTracker = createContextTracker(activeModelSpec);
   const doomGuard = createDoomLoopTracker({ warnThreshold: 3, abortThreshold: 6 });
 
   const traceSteps = [];
@@ -244,6 +343,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
   let lastAssistantNote = "";
   let totalPromptTokens = 0;
   let totalCompletionTokens = 0;
+  let lastUsedProvider = "default";
 
   const isCancelled = () => Boolean(signal?.aborted);
   const buildTranscript = () => {
@@ -268,124 +368,174 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
 
       let assistantContent = "";
       let assistantReasoning = "";
+      let assistantReasoningSignature = "";
       let assistantReasoningDetails = null;
       let toolCalls = [];
       let streamSucceeded = false;
+      let lastStreamErr = null;
 
-      const streamAbort = new AbortController();
-      const onOuterAbort = () => {
-        try { streamAbort.abort(); } catch (_) {}
-      };
-      signal?.addEventListener("abort", onOuterAbort, { once: true });
+      // 1. Streaming real-time dengan kaskade otomatis lintas-provider (Default -> Fallback Default -> Provider #1 -> #2 -> ...)
+      const streamChain = getModelChain(activeModelSpec);
+      if (streamChain.length === 0 && activeModelSpec) streamChain.push(activeModelSpec);
+      const activeTools = getAllToolDefinitions(sessionId);
 
-      contextTracker.setModel(activeModel);
-      contextTracker.noteRequest(estimateMessagesChars(currentMessages));
+      for (let mIdx = 0; mIdx < streamChain.length; mIdx++) {
+        if (isCancelled()) break;
+        const candidateSpec = streamChain[mIdx];
+        const { client: candidateClient, target: candidateTarget } = getClientForModel(candidateSpec, getClient());
+        if (!candidateClient) continue;
+        const candidateModel = candidateTarget.modelName || candidateSpec;
+        const candidateLabel = formatModelLabel(candidateSpec);
 
-      let currentThoughtId = null;
+        assistantContent = "";
+        assistantReasoning = "";
+        assistantReasoningSignature = "";
+        assistantReasoningDetails = null;
+        toolCalls = [];
+        let emittedDeltaThisAttempt = false;
 
-      try {
-        const stream = await client.chat.completions.create(
-          {
-            model: activeModel,
-            messages: currentMessages,
-            tools: getAllToolDefinitions(),
-            stream: true
-          },
-          { signal: streamAbort.signal, sessionId }
-        );
-
-        const toolCallAccumulator = {};
-
-        for await (const chunk of stream) {
-          if (isCancelled()) {
-            streamAbort.abort();
-            break;
-          }
-
-          if (chunk.usage) {
-            contextTracker.noteUsage(chunk.usage);
-            totalPromptTokens += Number(chunk.usage.prompt_tokens) || 0;
-            totalCompletionTokens += Number(chunk.usage.completion_tokens) || 0;
-          }
-
-          const choice = chunk.choices && chunk.choices[0];
-          if (!choice) continue;
-
-          const delta = choice.delta || {};
-          const rDelta = extractDeltaText(delta.reasoning_content || delta.reasoning);
-          const cDelta = extractDeltaText(delta.content);
-
-          if (rDelta) {
-            assistantReasoning += rDelta;
-            if (!currentThoughtId || lastEmittedKind !== "thought") {
-              currentThoughtId = `think-${++thoughtSeq}`;
-              pushOrUpdateUiStep({ id: currentThoughtId, kind: "think", label: "Berpikir", text: rDelta, status: "done" });
-            } else {
-              const cur = uiSteps.find((s) => s.id === currentThoughtId);
-              pushOrUpdateUiStep({ id: currentThoughtId, text: (cur?.text || "") + rDelta });
-            }
-            lastEmittedKind = "thought";
-            emit({ kind: "thought", id: currentThoughtId, text: rDelta });
-          }
-
-          if (cDelta) {
-            const needsSep =
-              lastEmittedKind &&
-              lastEmittedKind !== "text" &&
-              accumulatedAnswer &&
-              !accumulatedAnswer.endsWith("\n\n") &&
-              !cDelta.startsWith("\n");
-            const outPiece = needsSep ? `\n\n${cDelta}` : cDelta;
-            assistantContent += cDelta;
-            accumulatedAnswer += outPiece;
-            lastEmittedKind = "text";
-            emit({ kind: "delta", text: outPiece });
-          }
-
-          if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
-            assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
-          }
-
-          if (delta.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!toolCallAccumulator[idx]) {
-                toolCallAccumulator[idx] = { id: tc.id || "", type: "function", function: { name: "", arguments: "" } };
-              }
-              if (tc.id) toolCallAccumulator[idx].id = tc.id;
-              if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
-              if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
-              if (tc.extra_content) toolCallAccumulator[idx].extra_content = tc.extra_content;
-              if (tc.function?.thought_signature) {
-                toolCallAccumulator[idx].function.thought_signature = tc.function.thought_signature;
-              }
-            }
-          }
+        if (mIdx > 0) {
+          emit({ kind: "status", text: `Model sebelumnya gangguan — beralih ke ${candidateLabel}…` });
         }
 
-        toolCalls = Object.values(toolCallAccumulator);
-        streamSucceeded = true;
-      } catch (streamErr) {
-        if (isCancelled()) break;
-        console.warn(`[Hermes Stream] Sesi ${sessionId} stream gagal (${streamErr.message}); mencoba fallback non-stream...`);
-      } finally {
-        signal?.removeEventListener("abort", onOuterAbort);
+        const streamAbort = new AbortController();
+        const onOuterAbort = () => {
+          try { streamAbort.abort(); } catch (_) {}
+        };
+        signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+        contextTracker.setModel(candidateModel);
+        contextTracker.noteRequest(estimateMessagesChars(currentMessages));
+
+        let currentThoughtId = null;
+
+        try {
+          const stream = await candidateClient.chat.completions.create(
+            {
+              model: candidateModel,
+              messages: currentMessages,
+              tools: activeTools,
+              stream: true
+            },
+            { signal: streamAbort.signal, sessionId }
+          );
+
+          const toolCallAccumulator = {};
+
+          for await (const chunk of withStreamIdleWatchdog(stream, { abortController: streamAbort })) {
+            if (isCancelled()) {
+              streamAbort.abort();
+              break;
+            }
+
+            if (chunk.usage) {
+              contextTracker.noteUsage(chunk.usage);
+              totalPromptTokens += Number(chunk.usage.prompt_tokens) || 0;
+              totalCompletionTokens += Number(chunk.usage.completion_tokens) || 0;
+            }
+
+            const choice = chunk.choices && chunk.choices[0];
+            if (!choice) continue;
+
+            const delta = choice.delta || {};
+            const rDelta = extractDeltaText(delta.reasoning_content || delta.reasoning);
+            const cDelta = extractDeltaText(delta.content);
+
+            if (rDelta) {
+              assistantReasoning += rDelta;
+              if (!currentThoughtId || lastEmittedKind !== "thought") {
+                currentThoughtId = `think-${++thoughtSeq}`;
+                pushOrUpdateUiStep({ id: currentThoughtId, kind: "think", label: "Berpikir", text: rDelta, status: "done" });
+              } else {
+                const cur = uiSteps.find((s) => s.id === currentThoughtId);
+                pushOrUpdateUiStep({ id: currentThoughtId, text: (cur?.text || "") + rDelta });
+              }
+              lastEmittedKind = "thought";
+              emit({ kind: "thought", id: currentThoughtId, text: rDelta });
+            }
+
+            if (typeof delta.reasoning_signature === "string" && delta.reasoning_signature) {
+              assistantReasoningSignature += delta.reasoning_signature;
+            }
+
+            if (cDelta) {
+              const needsSep =
+                lastEmittedKind &&
+                lastEmittedKind !== "text" &&
+                accumulatedAnswer &&
+                !accumulatedAnswer.endsWith("\n\n") &&
+                !cDelta.startsWith("\n");
+              const outPiece = needsSep ? `\n\n${cDelta}` : cDelta;
+              assistantContent += cDelta;
+              accumulatedAnswer += outPiece;
+              lastEmittedKind = "text";
+              emittedDeltaThisAttempt = true;
+              emit({ kind: "delta", text: outPiece });
+            }
+
+            if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
+              assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
+            }
+
+            if (delta.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const idx = tc.index ?? 0;
+                if (!toolCallAccumulator[idx]) {
+                  toolCallAccumulator[idx] = { id: tc.id || "", type: "function", function: { name: "", arguments: "" } };
+                }
+                if (tc.id) toolCallAccumulator[idx].id = tc.id;
+                if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
+                if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
+                if (tc.extra_content) toolCallAccumulator[idx].extra_content = tc.extra_content;
+                if (tc.function?.thought_signature) {
+                  toolCallAccumulator[idx].function.thought_signature = tc.function.thought_signature;
+                }
+              }
+            }
+          }
+
+          toolCalls = Object.values(toolCallAccumulator);
+          recordModelSuccess(candidateSpec);
+          activeModelSpec = candidateSpec;
+          lastUsedProvider = candidateTarget.providerName || "default";
+          streamSucceeded = true;
+          break;
+        } catch (streamErr) {
+          if (isCancelled()) break;
+          lastStreamErr = streamErr;
+          recordModelFailure(candidateSpec, streamErr);
+          console.warn(
+            `[API Stream ${candidateLabel}] Sesi ${sessionId} gagal (${streamErr.message})${
+              mIdx + 1 < streamChain.length ? " → mencoba model/provider fallback berikutnya..." : ""
+            }`
+          );
+          // Jika sebagian teks sudah sempat tampil ke user, sisipkan pemisah bersih sebelum model cadangan melanjutkan
+          if (emittedDeltaThisAttempt && mIdx + 1 < streamChain.length) {
+            accumulatedAnswer += "\n\n";
+            emit({ kind: "delta", text: "\n\n" });
+          }
+        } finally {
+          signal?.removeEventListener("abort", onOuterAbort);
+        }
       }
 
       if (isCancelled()) break;
 
-      // Fallback non-streaming dengan Auto-Retry bila SSE terputus sebelum selesai
+      // 2. Fallback non-streaming (lintas-provider via createChatCompletionWithRetry) bila semua SSE stream gagal
       if (!streamSucceeded) {
+        emit({ kind: "status", text: "Streaming terputus — mencoba mode non-stream…" });
         const fallbackRes = await createChatCompletionWithRetry(
-          client,
+          getClient(),
           {
-            model: activeModel,
+            model: activeModelSpec,
             messages: currentMessages,
-            tools: getAllToolDefinitions(),
+            tools: activeTools,
             stream: false
           },
-          { maxAttempts: 3, baseDelayMs: 1500, label: "Hermes Fallback", reqOpts: { sessionId, signal } }
+          { maxAttempts: 2, baseDelayMs: 1500, label: "API Fallback", reqOpts: { sessionId, signal } }
         );
+        if (fallbackRes._usedModel) activeModelSpec = fallbackRes._usedModel;
+        if (fallbackRes._usedProvider) lastUsedProvider = fallbackRes._usedProvider;
         if (fallbackRes.usage) {
           contextTracker.noteUsage(fallbackRes.usage);
           totalPromptTokens += Number(fallbackRes.usage.prompt_tokens) || 0;
@@ -394,6 +544,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
         const msg = fallbackRes.choices?.[0]?.message || {};
         const fbReasoning = extractDeltaText(msg.reasoning_content || msg.reasoning);
         const fbContent = msg.content || "";
+        assistantReasoningSignature = typeof msg.reasoning_signature === "string" ? msg.reasoning_signature : "";
         assistantReasoningDetails = msg.reasoning_details || null;
         toolCalls = msg.tool_calls || [];
 
@@ -435,28 +586,28 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
         content: assistantContent || null,
         tool_calls: toolCalls,
         ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+        ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {}),
         ...(assistantReasoningDetails ? { reasoning_details: assistantReasoningDetails } : {})
       });
 
+      const { client: activeRoundClient } = getClientForModel(activeModelSpec, getClient());
+
       const parsedCalls = toolCalls.map((tc) => {
         const fnName = tc.function?.name || "tool";
-        let fnArgs = {};
-        try {
-          fnArgs = JSON.parse(tc.function?.arguments || "{}");
-        } catch {
-          fnArgs = {};
-        }
+        const parsed = parseToolArgsStrict(fnName, tc.function?.arguments);
+        const fnArgs = parsed.ok ? parsed.args : {};
         return {
           tc,
           id: tc.id || `call_${++toolSeq}`,
           fnName,
           fnArgs,
+          parseError: parsed.ok ? null : parsed.error,
           title: describeToolCall(fnName, fnArgs)
         };
       });
 
       const canRunParallel =
-        parsedCalls.length > 1 && parsedCalls.every((c) => PARALLEL_SAFE_TOOLS.has(c.fnName));
+        parsedCalls.length > 1 && parsedCalls.every((c) => !c.parseError && PARALLEL_SAFE_TOOLS.has(c.fnName));
 
       const executeSingleCall = async (callItem) => {
         const startedAt = Date.now();
@@ -472,24 +623,30 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
           output: null
         });
 
-        const toolOut = await executeTool(callItem.fnName, callItem.fnArgs, {
-          sessionId,
-          client,
-          model: activeModel,
-          shouldAbort: isCancelled,
-          onQuestion,
-          toolCallId: callItem.id,
-          onSubagentProgress: (prog) => {
-            emit({
-              kind: "status",
-              text: `Subagent ${prog.role}: ${describeToolCall(prog.tool, prog.args)} (langkah ${prog.step})`
-            });
-          }
-        });
+        let toolOut;
+        if (callItem.parseError) {
+          toolOut = callItem.parseError;
+        } else {
+          toolOut = await executeTool(callItem.fnName, callItem.fnArgs, {
+            sessionId,
+            client: activeRoundClient,
+            model: activeModelSpec,
+            shouldAbort: isCancelled,
+            onQuestion,
+            toolCallId: callItem.id,
+            onSubagentProgress: (prog) => {
+              emit({
+                kind: "status",
+                text: `Subagent ${prog.role}: ${describeToolCall(prog.tool, prog.args)} (langkah ${prog.step})`
+              });
+            }
+          });
+        }
 
+        const safeOut = redactSecrets(toolOut);
         const durationSec = Math.round(((Date.now() - startedAt) / 1000) * 10) / 10;
-        const failed = isFailedResult(toolOut);
-        const clippedUiOut = toolOut ? String(toolOut).slice(0, 1500) : null;
+        const failed = isFailedResult(safeOut);
+        const clippedUiOut = safeOut ? String(safeOut).slice(0, 1500) : null;
 
         emit({
           kind: "tool",
@@ -516,21 +673,21 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
         traceSteps.push({
           n: traceSteps.length + 1,
           desc: callItem.title,
-          args: traceArgs(callItem.fnName, callItem.fnArgs),
+          args: traceArgs(callItem.fnArgs),
           ok: !failed,
-          result: firstResultLine(toolOut),
-          ...(failed ? { detail: failureDetail(toolOut) } : {})
+          result: firstResultLine(safeOut),
+          ...(failed ? { detail: failureDetail(safeOut) } : {})
         });
 
-        originalToolOutputs.set(callItem.tc.id, toolOut);
+        originalToolOutputs.set(callItem.tc.id, safeOut);
         return {
           callItem,
-          toolOut,
+          toolOut: safeOut,
           failed,
           wireMsg: {
             role: "tool",
             tool_call_id: callItem.tc.id,
-            content: toolOut
+            content: safeOut
           }
         };
       };
@@ -573,18 +730,17 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
       // Pemangkasan output tool lama (cache-safe) + Mid-Turn Context Compression
       pruneToolOutputsBatchCacheSafe(currentMessages);
       await maybeCompressMidTurnMessages(currentMessages, {
-        client,
-        model: activeModel,
+        client: activeRoundClient,
+        model: activeModelSpec,
         sessionId,
         thresholdChars: contextTracker.thresholdChars(),
         originalToolOutputs,
-        turnStartIdx,
-        formatTodoFn: formatTodoForInjection
+        turnStartIdx
       });
     }
 
     if (isCancelled()) {
-      const partial = accumulatedAnswer.trim();
+      const partial = redactSecrets(accumulatedAnswer.trim());
       if (partial || traceSteps.length) {
         saveMemory(sessionId, "assistant", partial || "(Dihentikan pengguna)", null, {
           transcript: buildTranscript(),
@@ -611,11 +767,13 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
         cancelled: true,
         response: partial,
         conversation_id: apiSessionId,
+        usedModel: activeModelSpec,
+        usedProvider: lastUsedProvider,
         usage: mapContextUsage(contextTracker, totalPromptTokens, totalCompletionTokens)
       };
     }
 
-    const finalText = accumulatedAnswer.trim() || "(Selesai)";
+    const finalText = redactSecrets(accumulatedAnswer.trim()) || "(Selesai)";
     clearTurnCheckpoint(sessionId);
     saveMemory(sessionId, "assistant", finalText, null, {
       transcript: buildTranscript(),
@@ -631,21 +789,22 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
     });
     invalidateMemorySnapshot(sessionId);
 
-    // Jalankan ingest RAG & rolling compaction secara background agar respons selesai instan ke user
     ingestChatMessage(sessionId, "assistant", finalText).catch(() => {});
-    maybeCompactHistory(sessionId, activeModel).catch(() => {});
+    maybeCompactHistory(sessionId, activeModelSpec).catch(() => {});
 
     return {
       status: "SUCCESS",
       response: finalText,
       conversation_id: apiSessionId,
+      usedModel: activeModelSpec,
+      usedProvider: lastUsedProvider,
       usage: mapContextUsage(contextTracker, totalPromptTokens, totalCompletionTokens)
     };
   } catch (err) {
     if (isCancelled()) {
-      return { status: "CANCELLED", cancelled: true, response: accumulatedAnswer.trim(), conversation_id: apiSessionId };
+      return { status: "CANCELLED", cancelled: true, response: redactSecrets(accumulatedAnswer.trim()), conversation_id: apiSessionId };
     }
-    const errMsg = String(err?.message || err);
+    const errMsg = redactSecrets(String(err?.message || err));
     saveTurnCheckpoint(sessionId, {
       status: "error",
       userRequest: userVisibleText,
@@ -667,11 +826,13 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
 
     return {
       status: "ERROR",
-      response: accumulatedAnswer.trim() ? `${accumulatedAnswer.trim()}\n\nError API: ${errMsg}` : `Error API: ${errMsg}`,
+      response: accumulatedAnswer.trim() ? `${redactSecrets(accumulatedAnswer.trim())}\n\nError API: ${errMsg}` : `Error API: ${errMsg}`,
       raw_output: errMsg,
       needLogin: isAuthErr,
       limitDetected: isLimitErr ? { window: "api", label: "Kuota / Rate Limit API" } : null,
-      conversation_id: apiSessionId
+      conversation_id: apiSessionId,
+      usedModel: activeModelSpec,
+      usedProvider: lastUsedProvider
     };
   }
 }

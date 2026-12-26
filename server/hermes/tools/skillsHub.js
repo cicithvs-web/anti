@@ -6,7 +6,7 @@
  *   - `audit`: memindai isi `SKILL.md` terhadap serangan Prompt Injection, pencurian kredensial (`.env`/SSH/Token),
  *     dan payload eksekusi berbahaya (`curl | bash`, `base64 -d | sh`, reverse shell).
  *   - `install`: mengunduh `SKILL.md` dari GitHub (`owner/repo`, `owner/repo/path`, atau URL HTTPS mentah),
- *     memvalidasi keamanannya otomatis, lalu memasangnya ke `/home/AntiGPT/skills/<name>/SKILL.md`!
+ *     memvalidasi keamanannya otomatis, lalu memasangnya ke `/workspace/skills/<name>/SKILL.md`!
  *   - `remove`: menghapus skill pribadi dari workspace sesi.
  */
 
@@ -265,7 +265,7 @@ async function toolSkillsHub(args = {}) {
     return (
       `✅ Skill **${saved.name}** berhasil diunduh, diaudit, dan dipasang!\n` +
       `• Sumber: ${usedUrl}\n` +
-      `• Lokasi: /home/AntiGPT/skills/${saved.name}/SKILL.md` +
+      `• Lokasi: /workspace/skills/${saved.name}/SKILL.md` +
       warnLine +
       `\n• Panggil \`read_skill({ skill_name: "${saved.name}" })\` kapan saja untuk menggunakannya.`
     );
@@ -274,10 +274,10 @@ async function toolSkillsHub(args = {}) {
   if (action === "remove" || action === "uninstall") {
     const rawName = String(args.name || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
     if (!rawName) return "❌ Parameter 'name' skill workspace yang ingin dihapus wajib diisi.";
-    const guard = resolveInWorkspace(`/home/AntiGPT/skills/${rawName}`, sessionId);
+    const guard = resolveInWorkspace(`/workspace/skills/${rawName}`, sessionId);
     if (!guard.ok) return `⛔ ${guard.error}`;
     if (!fs.existsSync(guard.path)) {
-      return `ℹ️ Skill workspace '${rawName}' tidak ditemukan di /home/AntiGPT/skills/.`;
+      return `ℹ️ Skill workspace '${rawName}' tidak ditemukan di /workspace/skills/.`;
     }
     fs.rmSync(guard.path, { recursive: true, force: true });
     return `🗑️ Skill workspace '${rawName}' berhasil dihapus.`;

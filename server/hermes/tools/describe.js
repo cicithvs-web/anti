@@ -21,6 +21,19 @@ function describeToolCall(name, args = {}) {
       .replace(/(["']?(api[_-]?key|token|secret|password|authorization)["']?)\s*[:=]\s*["']?[^\s,"'}]+/gi, "$1:***");
 
   switch (name) {
+    case "bash": {
+      const cmd = oneLine(maskSecret(args.command), 75, "perintah");
+      const desc = args.description ? `${oneLine(args.description, 45)} — ` : "";
+      return `${desc}menjalankan \`${cmd}\`${args.run_in_background || args.background ? " (background)" : ""}`;
+    }
+    case "job_output":
+      return args.wait
+        ? `menunggu job ${oneLine(args.job_id, 20, "?")} selesai`
+        : `membaca output baru job ${oneLine(args.job_id, 20, "?")}`;
+    case "job_list":
+      return "memeriksa daftar background job aktif";
+    case "job_kill":
+      return `menghentikan background job ${oneLine(args.job_id, 20, "?")}`;
     case "run_command": {
       const cmd = oneLine(maskSecret(args.command), 90, "perintah");
       return `menjalankan \`${cmd}\`${args.background ? " (latar belakang)" : ""}`;
@@ -67,16 +80,24 @@ function describeToolCall(name, args = {}) {
       return `membaca ${oneLine(args.url, 70)}`;
     case "http_request":
       return `${oneLine((args.method || "GET").toUpperCase(), 8)} ${oneLine(args.url, 70)}`;
-    case "file_read":
-      return `membaca ${oneLine(path.basename(args.path || ""), 40)}`;
-    case "file_write":
-      return `menulis ${oneLine(path.basename(args.path || ""), 40)} (${Buffer.byteLength(String(args.content || ""))} byte)`;
+    case "read":
+    case "file_read": {
+      const fp = args.file_path || args.path || "";
+      return `membaca ${oneLine(path.basename(fp) || fp, 40)}`;
+    }
+    case "write":
+    case "file_write": {
+      const fp = args.file_path || args.path || "";
+      return `menulis ${oneLine(path.basename(fp) || fp, 40)} (${Buffer.byteLength(String(args.content || ""))} byte)`;
+    }
+    case "edit":
     case "file_edit": {
-      const count = Array.isArray(args.edits) ? ` (${args.edits.length} blok)` : "";
-      return `mengedit bagian ${oneLine(path.basename(args.path || ""), 40)}${count}`;
+      const fp = args.file_path || args.path || "";
+      const count = Array.isArray(args.edits) ? ` (${args.edits.length} blok)` : args.replace_all ? " (replace_all)" : "";
+      return `mengedit ${oneLine(path.basename(fp) || fp, 40)}${count}`;
     }
     case "apply_patch": {
-      const patchTxt = String(args.patch || "");
+      const patchTxt = String(args.input || args.patch || "");
       const headers = patchTxt.match(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*(.+)$/gm) || [];
       const firstFile = headers[0]
         ? path.basename(headers[0].replace(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*/, "").split("->")[0].trim())
@@ -84,6 +105,7 @@ function describeToolCall(name, args = {}) {
       const extra = headers.length > 1 ? ` (+${headers.length - 1} file lain)` : "";
       return `menerapkan patch V4A pada ${oneLine(firstFile, 35)}${extra}`;
     }
+    case "todo_write":
     case "todo_list": {
       if (args.clear) return "membersihkan daftar tugas";
       if (!Array.isArray(args.todos)) return "membaca daftar rencana tugas";
@@ -99,17 +121,23 @@ function describeToolCall(name, args = {}) {
       return args.action === "list"
         ? "melihat riwayat snapshot undo"
         : `membatalkan perubahan file ${args.path ? oneLine(path.basename(args.path), 30) : "terakhir"}`;
+    case "glob":
+      return `mencari file "${oneLine(args.pattern, 40)}"${args.path ? ` di ${oneLine(path.basename(args.path) || args.path, 25)}` : ""}`;
+    case "grep":
+      return `grep "${oneLine(args.pattern, 45)}"${args.include ? ` (${oneLine(args.include, 18)})` : ""}`;
     case "file_list":
       return `daftar isi ${oneLine(args.path || ".", 40)}`;
     case "code_search":
       return `mencari kode "${oneLine(args.query, 45)}"${args.file_pattern ? ` (${oneLine(args.file_pattern, 15)})` : ""}`;
+    case "lsp":
     case "code_intel": {
-      const act = String(args.action || "symbols").toLowerCase();
-      const sym = oneLine(args.symbol || args.query || "", 35);
-      const tgt = oneLine(path.basename(args.path || "work"), 35);
-      if (act === "definition" || act === "def") return `mencari definisi simbol \`${sym}\``;
-      if (act === "references" || act === "refs") return `melacak referensi simbol \`${sym}\``;
-      if (act === "diagnostics" || act === "typecheck") return `menjalankan typecheck & diagnostik proyek (${tgt})`;
+      const act = String(args.action || args.operation || "symbols").toLowerCase();
+      const sym = oneLine(args.symbol || args.query || (args.line ? `L${args.line}` : ""), 35);
+      const rawTgt = args.path || args.filePath || args.file_path || "work";
+      const tgt = oneLine(path.basename(rawTgt) || rawTgt, 35);
+      if (act.includes("def")) return `mencari definisi simbol \`${sym}\``;
+      if (act.includes("ref") || act.includes("call")) return `melacak referensi simbol \`${sym}\``;
+      if (act.includes("diag") || act === "typecheck") return `menjalankan typecheck & diagnostik proyek (${tgt})`;
       return `memetakan simbol AST (${tgt})`;
     }
     case "system_info":
@@ -128,10 +156,22 @@ function describeToolCall(name, args = {}) {
     case "schedule_agent_task": {
       const kapan = args.at
         ? `pada ${oneLine(args.at, 20)}`
-        : `${oneLine(args.minutes_from_now, 6)} menit lagi`;
-      const ulang = args.repeat && args.repeat !== "none" ? ` (${oneLine(args.repeat, 10)})` : "";
+        : args.minutes_from_now
+        ? `${oneLine(args.minutes_from_now, 6)} menit lagi`
+        : args.every_minutes
+        ? `tiap ${oneLine(args.every_minutes, 6)} menit`
+        : "berkala";
+      const ulang = args.every_minutes
+        ? ` (tiap ${oneLine(args.every_minutes, 6)}m)`
+        : args.repeat && args.repeat !== "none"
+        ? ` (${oneLine(args.repeat, 10)})`
+        : "";
       return `menjadwalkan tugas otonom ${kapan}${ulang}: ${oneLine(args.task, 50)}`;
     }
+    case "list_tasks":
+      return "memeriksa daftar tugas terjadwal & pengingat aktif";
+    case "cancel_task":
+      return `membatalkan tugas terjadwal ${oneLine(args.task_id, 28, "?")}`;
     case "search_knowledge":
       return `mencari semantik "${oneLine(args.query, 50)}"${args.source ? ` di ${oneLine(args.source, 20)}` : ""}`;
     case "save_knowledge":
@@ -176,12 +216,22 @@ function describeToolCall(name, args = {}) {
     case "search_raw_memory":
       return `mencari arsip obrolan "${oneLine(args.query, 40)}"`;
     case "delegate_task":
-      return `mendelegasikan ke subagent ${oneLine(args.role || "coder", 12)}: "${oneLine(args.task, 50)}"`;
+      return `mendelegasikan ke subagent ${oneLine(args.role || "coder", 12)}${args.background ? " (background)" : ""}: "${oneLine(args.task, 50)}"`;
     case "delegate_parallel_tasks": {
       const list = Array.isArray(args.tasks) ? args.tasks : [];
       const roles = list.map((t) => oneLine(t?.role || "agent", 12)).join(", ");
-      return `menjalankan ${list.length} subagent paralel (${roles || "swarm"})`;
+      return `menjalankan ${list.length} subagent paralel${args.background ? " (background)" : ""} (${roles || "swarm"})`;
     }
+    case "list_agents":
+      return "memeriksa daftar subagent aktif & kapasitas slot";
+    case "send_message":
+      return `mengirim arahan ke subagent ${oneLine(args.agent_id, 16, "?")}: "${oneLine(args.message, 45)}"`;
+    case "wait_agent": {
+      const ids = Array.isArray(args.agent_ids) && args.agent_ids.length ? args.agent_ids.join(", ") : "semua subagent aktif";
+      return `menunggu subagent (${oneLine(args.mode || "all", 5)}): ${oneLine(ids, 40)}`;
+    }
+    case "interrupt_agent":
+      return `menghentikan subagent ${oneLine(args.agent_id, 16, "?")}${args.reason ? ` (${oneLine(args.reason, 30)})` : ""}`;
     case "manage_worktree": {
       const act = String(args.action || "list").toLowerCase();
       const target = oneLine(args.agent_id || args.worktree_id || "semua", 20);
@@ -190,6 +240,10 @@ function describeToolCall(name, args = {}) {
       if (act === "cleanup") return `membersihkan worktree ${target}`;
       return "memeriksa daftar Git worktree aktif";
     }
+    case "swarm_post":
+      return `memposting [${oneLine(args.kind || "status", 10)}] ke Swarm Board: "${oneLine(args.message, 45)}"`;
+    case "swarm_read":
+      return "membaca pembaruan & status subagent di Swarm Board";
     case "send_photo":
       return `mengirim foto ${oneLine(path.basename(args.file_path || ""), 30)} ke Telegram`;
     case "send_file":

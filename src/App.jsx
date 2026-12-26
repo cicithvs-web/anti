@@ -1090,7 +1090,12 @@ export default function App() {
         defaultProvider={chatProvider}
       />
 
-      <AccountSheet open={accountOpen} onClose={() => setAccountOpen(false)} onChanged={setAccount} />
+      <AccountSheet
+        open={accountOpen}
+        onClose={() => setAccountOpen(false)}
+        onChanged={setAccount}
+        onApiChanged={() => refreshModels('api', true)}
+      />
     </div>
   );
 }

@@ -352,10 +352,10 @@ export function agyPromptStream(slug, text, model, conversationId, onEvent, sign
 // ---------- Warm Persistent `agy acp` Pool + Pre-Warm ----------
 // Menjaga proses `agy acp` tetap hangat di RAM lintas giliran (seperti `agy` langsung di terminal),
 // sehingga tidak perlu cold-boot binary 375 MB + loadCodeAssist + fetchAvailableModels di setiap pesan.
-const MAX_WARM_ACP = Math.max(1, parseInt(process.env.AGY_WARM_POOL_MAX || '6', 10) || 6);
+const MAX_WARM_ACP = Math.max(1, parseInt(process.env.AGY_WARM_POOL_MAX || '4', 10) || 4);
 const WARM_IDLE_MS = Math.max(60_000, (parseFloat(process.env.AGY_WARM_IDLE_MIN || '20') || 20) * 60 * 1000);
 const DRAFT_IDLE_MS = 5 * 60 * 1000;
-const acpPool = new Map(); // slug -> { worker, spawnPromise, busy, authKey, lastUsedAt, idleTimer, draftTimer, isDraft }
+const acpPool = new Map(); // slug -> { worker, spawnPromise, busy, preparing, closed, authKey, lastUsedAt, idleTimer, draftTimer, isDraft }
 
 function currentAuthKey() {
   const email = whoamiEmail();
@@ -372,11 +372,20 @@ export function closeWarmSession(slug, { killContainer = false, immediate = fals
   const clean = slugify(slug || 'default');
   const entry = acpPool.get(clean);
   if (entry) {
+    entry.closed = true;
     acpPool.delete(clean);
     clearEntryTimers(entry);
     if (entry.worker) {
-      if (immediate) entry.worker.killNow();
-      else entry.worker.close().catch(() => {});
+      const w = entry.worker;
+      if (immediate) {
+        w.killNow();
+      } else {
+        w.close().then(({ forced }) => {
+          if (forced && !acpPool.has(clean)) {
+            try { killAgy(clean); } catch {}
+          }
+        }).catch(() => {});
+      }
     }
   }
   if (killContainer) {
@@ -395,7 +404,7 @@ onSandboxStop((slug) => closeWarmSession(slug));
 
 function evictOverflowIdleWorkers(exceptSlug = '') {
   const idleEntries = [...acpPool.entries()]
-    .filter(([k, e]) => k !== exceptSlug && !e.busy)
+    .filter(([k, e]) => k !== exceptSlug && !e.busy && !e.preparing && !e.spawnPromise)
     .sort((a, b) => (a[1].lastUsedAt || 0) - (b[1].lastUsedAt || 0));
   while (acpPool.size > MAX_WARM_ACP && idleEntries.length) {
     const [victimSlug] = idleEntries.shift();
@@ -406,7 +415,7 @@ function evictOverflowIdleWorkers(exceptSlug = '') {
 function armWarmIdleTimer(slug, entry) {
   if (entry.idleTimer) clearTimeout(entry.idleTimer);
   entry.idleTimer = setTimeout(() => {
-    if (acpPool.get(slug) === entry && !entry.busy) {
+    if (acpPool.get(slug) === entry && !entry.busy && !entry.preparing && !entry.closed) {
       closeWarmSession(slug);
     }
   }, WARM_IDLE_MS);
@@ -416,7 +425,7 @@ function armWarmIdleTimer(slug, entry) {
 function armDraftCleanupTimer(slug, entry) {
   if (entry.draftTimer) clearTimeout(entry.draftTimer);
   entry.draftTimer = setTimeout(async () => {
-    if (acpPool.get(slug) !== entry || entry.busy) return;
+    if (acpPool.get(slug) !== entry || entry.busy || entry.preparing || entry.closed) return;
     const sessionDir = path.join(BASE, slug);
     const draftMarker = path.join(sessionDir, '.draft');
     const stateFile = path.join(sessionDir, 'state.json');
@@ -433,19 +442,25 @@ function armDraftCleanupTimer(slug, entry) {
 async function acquireWarmWorker(slug, authKey, { isDraft = false } = {}) {
   const existing = acpPool.get(slug);
   if (existing) {
-    if (existing.authKey === authKey && !existing.worker?.isDead()) {
-      if (existing.spawnPromise) await existing.spawnPromise;
-      if (existing.worker && !existing.worker.isDead()) {
+    if (!existing.closed && existing.authKey === authKey && !existing.worker?.isDead()) {
+      if (existing.spawnPromise) {
+        try { await existing.spawnPromise; } catch {}
+      }
+      if (!existing.closed && acpPool.get(slug) === existing && existing.worker && !existing.worker.isDead()) {
         return { entry: existing, reused: true };
       }
     }
-    closeWarmSession(slug, { immediate: true });
+    if (acpPool.get(slug) === existing) {
+      closeWarmSession(slug, { immediate: true });
+    }
   }
 
   const entry = {
     worker: null,
     spawnPromise: null,
     busy: false,
+    preparing: false,
+    closed: false,
     authKey,
     lastUsedAt: Date.now(),
     idleTimer: null,
@@ -462,6 +477,14 @@ async function acquireWarmWorker(slug, authKey, { isDraft = false } = {}) {
       brainDir: path.join(AGY_CLI_DIR, 'brain'),
       log: (s) => console.warn(`[agy acp ${slug}] ${s}`),
     });
+    if (entry.closed || acpPool.get(slug) !== entry) {
+      worker.close().then(({ forced }) => {
+        if (forced && !acpPool.has(slug)) {
+          try { killAgy(slug); } catch {}
+        }
+      }).catch(() => {});
+      throw new Error('ACP worker dibatalkan saat proses mulai');
+    }
     entry.worker = worker;
     return worker;
   })();
@@ -504,29 +527,40 @@ export async function prewarmAgyChat(rawSlug, { model, isDraft = false } = {}) {
   }
 
   const cur = acpPool.get(slug);
-  if (cur?.busy) return { ok: true, busy: true };
+  if (cur?.busy || cur?.preparing) return { ok: true, busy: !!cur.busy, preparing: !!cur.preparing };
 
   if (!hasState && isDraft) {
     topicDir(slug);
     try { fs.writeFileSync(path.join(sessionDir, '.draft'), String(Date.now())); } catch {}
   }
 
+  let entry = null;
   try {
-    const { entry } = await acquireWarmWorker(slug, authKey, { isDraft: !hasState && isDraft });
-    if (entry.busy) return { ok: true, busy: true };
+    ({ entry } = await acquireWarmWorker(slug, authKey, { isDraft: !hasState && isDraft }));
+    if (entry.busy || entry.closed || acpPool.get(slug) !== entry) {
+      return { ok: true, busy: !!entry.busy };
+    }
+    entry.preparing = true;
     const targetModel = model || st.model || DEFAULT_MODEL;
     await entry.worker.prepareSession({
       conversationId: st.conversation_id || null,
       model: targetModel,
     });
+    if (entry.busy || entry.closed || acpPool.get(slug) !== entry) {
+      return { ok: true, busy: !!entry.busy };
+    }
     entry.lastUsedAt = Date.now();
     touchSandbox(slug);
     if (!hasState && isDraft) armDraftCleanupTimer(slug, entry);
     else armWarmIdleTimer(slug, entry);
     return { ok: true, warm: true, sessionId: entry.worker.getSessionId() };
   } catch (e) {
-    closeWarmSession(slug);
+    if (entry && acpPool.get(slug) === entry && !entry.busy) {
+      closeWarmSession(slug);
+    }
     return { ok: false, error: String(e?.message || e) };
+  } finally {
+    if (entry) entry.preparing = false;
   }
 }
 
@@ -631,26 +665,29 @@ export async function agyPromptAcp(slug, text, model, conversationId, onEvent, s
       onEvent?.(ev);
     };
 
-    const r = await entry.worker.runTurn({
-      text,
-      model,
-      conversationId,
-      onEvent: wrappedOnEvent,
-      signal,
-      onActivity: bumpActivity,
-      onQuestion: onQuestion && (async (q) => {
-        pauseTimers();
-        try { return await onQuestion(q); } finally { resumeTimers(); }
-      }),
-    });
+    let r;
+    try {
+      r = await entry.worker.runTurn({
+        text,
+        model,
+        conversationId,
+        onEvent: wrappedOnEvent,
+        signal,
+        onActivity: bumpActivity,
+        onQuestion: onQuestion && (async (q) => {
+          pauseTimers();
+          try { return await onQuestion(q); } finally { resumeTimers(); }
+        }),
+      });
+    } finally {
+      clearTurnTimers();
+      signal?.removeEventListener('abort', onAbortHard);
+      entry.busy = false;
+      entry.lastUsedAt = Date.now();
+    }
 
-    clearTurnTimers();
-    signal?.removeEventListener('abort', onAbortHard);
-    entry.busy = false;
-    entry.lastUsedAt = Date.now();
-
-    // Jika worker hangat lama ternyata mati tepat sebelum giliran mulai, coba ulang sekali dengan worker segar
-    if (attempt === 0 && reused && !emittedAnything && r.status === 'ERROR' && r.closed && !timedOut && !signal?.aborted) {
+    // Jika worker hangat mati tepat sebelum giliran mulai (termasuk saat prepareSession), coba ulang sekali dengan worker segar
+    if (attempt === 0 && !emittedAnything && r.status === 'ERROR' && r.closed && !timedOut && !signal?.aborted) {
       closeWarmSession(slug, { immediate: true });
       continue;
     }

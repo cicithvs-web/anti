@@ -16,7 +16,7 @@ const {
   mutateSessionNotes,
   NOTES_CHAR_LIMIT,
   searchRawMemory
-} = require("../workspaceMemory");
+} = require("../workspaceMemory.js");
 const { writeTextAtomic } = require("../lib/atomicFile");
 
 function executeSingleMemoryOp(sid, { target = "notes", action = "read", content, new_text, old_text, category, id, supersedes, active_files, active_services, status }) {

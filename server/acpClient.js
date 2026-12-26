@@ -555,8 +555,8 @@ export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
           sessionId = conversationId;
           currentModel = null;
         } catch (e) {
-          log(`session/resume ${conversationId} gagal (${e.message}) → buat sesi baru`);
           if (dead) throw e;
+          log(`session/resume ${conversationId} gagal (${e.message}) → buat sesi baru`);
           sessionId = null;
           currentModel = null;
         }
@@ -579,6 +579,7 @@ export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
         await request('session/set_model', { sessionId, modelId: model });
         currentModel = model;
       } catch (e) {
+        if (dead) throw e;
         if (/unknown model id/i.test(String(e?.message || '')) && model !== FALLBACK_VALID_MODEL) {
           log(`model "${model}" tidak dikenal di versi agy ini → fallback ke ${FALLBACK_VALID_MODEL}`);
           await request('session/set_model', { sessionId, modelId: FALLBACK_VALID_MODEL });
@@ -604,7 +605,20 @@ export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
       }
 
       turnStderr = '';
-      await _prepareSession({ conversationId, model });
+      try {
+        await _prepareSession({ conversationId, model });
+      } catch (e) {
+        const detail = e?.data ? ` ${typeof e.data === 'string' ? e.data : JSON.stringify(e.data)}` : '';
+        const msg = `${e?.message || e}${detail}`;
+        return {
+          status: 'ERROR',
+          response: msg,
+          conversation_id: conversationId || sessionId,
+          error: msg,
+          closed: dead,
+          stderr: turnStderr,
+        };
+      }
       onEvent({ kind: 'session', id: sessionId });
       hasRunAnyTurn = true;
 
@@ -785,6 +799,7 @@ export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
               response: response || `${e.message}${detail}`,
               conversation_id: sessionId,
               error: `${e.message}${detail}`,
+              closed: dead,
             });
           }
         })();
@@ -793,13 +808,18 @@ export function createAcpWorker(proc, { cwd, brainDir, log = () => {} } = {}) {
   }
 
   async function close({ forceMs = 3500 } = {}) {
+    let forced = false;
     if (!dead) {
       try { proc.stdin?.end(); } catch {}
-      const t = setTimeout(() => { try { proc.kill('SIGKILL'); } catch {} }, forceMs);
+      const t = setTimeout(() => {
+        forced = true;
+        try { proc.kill('SIGKILL'); } catch {}
+      }, forceMs);
       t.unref?.();
       await closedPromise;
       clearTimeout(t);
     }
+    return { forced };
   }
 
   function killNow() {

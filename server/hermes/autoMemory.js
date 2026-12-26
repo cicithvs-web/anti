@@ -1,5 +1,10 @@
 /**
- * server/hermes/autoMemory.js — Ekstraksi otomatis keputusan user ke .memory/decisions.md saat kompaksi.
+ * bot/autoMemory.js — Ekstraksi otomatis keputusan/preferensi user saat peringkasan berjalan.
+ *
+ * Model utama sering lupa memanggil record_decision. Karena itu panggilan peringkas (yang sudah
+ * berjalan setelah giliran) sekaligus diminta menyebut keputusan baru, lalu hasilnya ditulis ke
+ * .memory/decisions.md dengan kategori berawalan "Otomatis" supaya mudah dikenali dan bisa dicabut
+ * lewat forget_decision.
  */
 
 const { recordDecision, listActiveDecisions } = require("./workspaceMemory");
@@ -10,6 +15,7 @@ const MAX_AUTO_DECISIONS = 5;
 const MIN_DECISION_CHARS = 8;
 const MAX_DECISION_CHARS = 300;
 
+/** Teks instruksi + daftar keputusan aktif untuk ditempel ke prompt peringkas. */
 function buildDecisionExtractionPrompt(activeDecisions) {
   const existing = activeDecisions.length
     ? activeDecisions.map((d) => `#${d.id} [${d.category}] ${d.text}`).join("\n")
@@ -24,11 +30,16 @@ Setelah ringkasan, tulis satu baris persis "${DECISIONS_MARKER}", lalu daftar ke
 Jika keputusan baru menggantikan salah satu yang sudah tercatat, pakai format:
 - GANTI #nomor [Kategori] isi keputusan baru
 Aturan ketat:
-- Hanya dari pesan USER: pilihan eksplisit, persetujuan atas usulan Assistant, aturan atau preferensi yang berlaku seterusnya.
-- JANGAN catat usulan Assistant yang belum disetujui atau hal yang sudah ada di daftar tercatat.
-- Jika tidak ada, tulis persis: - tidak ada`;
+- Hanya dari pesan USER: pilihan eksplisit (mis. "pakai opsi B", "jangan pakai X"), persetujuan atas usulan Assistant, aturan atau preferensi yang berlaku seterusnya (bahasa, gaya jawaban, teknologi yang dipakai).
+- JANGAN catat: usulan Assistant yang belum disetujui, permintaan sekali jalan, detail tugas sementara, atau hal yang sudah ada di daftar tercatat.
+- Lebih baik tidak mencatat daripada salah mencatat. Jika tidak ada, tulis persis: - tidak ada`;
 }
 
+/**
+ * Memisahkan keluaran peringkas menjadi ringkasan dan daftar keputusan.
+ * Jika penanda tidak ada, seluruh teks dianggap ringkasan.
+ * @returns {{ summary: string, decisions: Array<{supersedes:number|null, category:string, text:string}> }}
+ */
 function parseCompactionOutput(output) {
   const raw = String(output || "");
   const markerRe = /^[ \t]*={3}[ \t]*KEPUTUSAN[ \t]*={3}[ \t]*$/im;
@@ -57,6 +68,7 @@ function normalize(text) {
   return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 }
 
+/** True jika teks sudah (hampir) sama dengan salah satu keputusan aktif. */
 function isDuplicate(text, active) {
   const n = normalize(text);
   if (!n) return true;
@@ -66,6 +78,10 @@ function isDuplicate(text, active) {
   });
 }
 
+/**
+ * Menulis keputusan hasil ekstraksi ke decisions.md. Tidak pernah melempar error.
+ * @returns {number} jumlah keputusan yang ditulis
+ */
 function applyAutoDecisions(sessionId, decisions) {
   let written = 0;
   for (const d of decisions || []) {
@@ -75,7 +91,9 @@ function applyAutoDecisions(sessionId, decisions) {
       const supersedes = d.supersedes && active.some((a) => a.id === d.supersedes) ? d.supersedes : null;
       recordDecision(sessionId, d.text, `${AUTO_CATEGORY_PREFIX} · ${d.category}`, supersedes);
       written++;
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[Auto Memory] Gagal mencatat keputusan otomatis sesi ${sessionId}:`, err.message);
+    }
   }
   return written;
 }

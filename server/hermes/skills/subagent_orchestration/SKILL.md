@@ -1,20 +1,29 @@
 ---
 name: subagent_orchestration
-description: Panduan orkestrasi & pendelegasian tugas ke Subagent mandiri dengan peran dinamis dan Git Worktree terisolasi.
+description: Panduan orkestrasi Subagent v3, background swarm, kontrol hidup (list_agents/send_message/wait_agent/interrupt_agent), SwarmBoard, verify_command, & Git Worktree terisolasi.
 ---
 
-# Panduan Keahlian: Orkestrasi Subagent Mandiri
+# Panduan Keahlian: Orkestrasi Subagent v3 & SwarmBoard
 
-Skill ini digunakan ketika user memberikan tugas besar, kompleks, atau multi-langkah teknis beruntun. Sebagai Lead Agent, kamu dapat mendelegasikan sub-tugas ke Subagent agar jendela konteks chat utama tetap bersih dan hemat token.
+Gunakan skill ini untuk tugas besar, paralel, atau multi-langkah agar jendela konteks obrolan utama tetap bersih dan hemat token.
 
-## Tool Orkestrasi
+## Tool Orkestrasi Subagent v3
 - `delegate_task`:
-  - `role`: `"coder"`, `"researcher"`, `"tester"`, `"general"`, atau peran kustom apa pun (mis. `"Security Auditor"`, `"Data Analyst"`).
+  - `role`: `"planner"`, `"coder"`, `"reviewer"`, `"researcher"`, `"tester"`, `"general"`, atau peran kustom.
   - `task`: Instruksi tugas spesifik & mandiri.
-  - `resume_id`: ID subagent sebelumnya (`sub_xxxxxx`) bila ingin meminta revisi tanpa mengulang konteks dari nol.
-  - `use_worktree`: Set `true` bila beberapa subagent mengedit repo yang sama agar bekerja di `/home/AntiGPT/.worktrees/<id>`.
-- `delegate_parallel_tasks`: menjalankan 2–4 subagent secara paralel bersamaan.
-- `manage_worktree`: `list`, `diff`, `merge` (auto-commit + merge ke repo utama + hapus worktree), dan `cleanup`.
+  - `background`: Set `true` untuk meluncurkan di latar belakang (non-blocking) agar kamu bisa lanjut bekerja atau meluncurkan subagent lain.
+  - `verify_command`: Perintah verifikasi otomatis (mis. `npm test` / `pytest`) yang wajib hijau sebelum subagent dianggap selesai.
+  - `resume_id`: ID subagent sebelumnya (`sub_xxxxxx`) untuk revisi tanpa mengulang konteks dari nol.
+  - `use_worktree`: Set `true` bila beberapa coder mengedit repo yang sama agar bekerja di `/home/AntiGPT/.worktrees/<id>`.
+- `delegate_parallel_tasks`: menjalankan beberapa subagent secara paralel bersamaan (mendukung `background: true`, `use_worktree: true`, `verify_command`).
+- **Kontrol Hidup Subagent Background:**
+  - `list_agents`: lihat slot aktif, status, dan progres setiap subagent.
+  - `send_message`: kirim arahan tambahan mid-turn (`<direct-message>`) atau bangunkan subagent idle.
+  - `wait_agent`: tunggu subagent selesai (`mode: "any"` atau `"all"`).
+  - `interrupt_agent`: hentikan satu subagent tertentu tanpa mengganggu yang lain.
+- **Live Swarm Message Bus:**
+  - `swarm_post` & `swarm_read`: berbagi kontrak API, keputusan, atau blocker antar-subagent secara real-time (`<swarm-updates>`).
+- `manage_worktree`: `list`, `diff`, `merge`, dan `cleanup` untuk Git Worktree subagent.
 
 ## Konvensi Folder Kerja
 - Simpan proyek dan file hasil akhir yang perlu dilihat/diunduh user di `/home/AntiGPT/project/`.

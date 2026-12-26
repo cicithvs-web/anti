@@ -719,16 +719,25 @@ function toolLabel(name, p = {}, fallbackTitle = '') {
   const f = (x) => String(x || '').split('/').pop();
   const map = {
     run_command: () => `Jalankan: ${p.CommandLine || p.command || ''}`,
+    bash: () => (p.description ? `${p.description}` : `Jalankan: ${p.command || ''}`),
+    job_output: () => `Cek output job ${p.job_id || p.id || ''}`,
+    job_list: () => 'Lihat daftar job background',
+    job_kill: () => `Hentikan job ${p.job_id || p.id || ''}`,
     execute_bash: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
     shell: () => `Jalankan: ${p.command || p.CommandLine || ''}`,
+    read: () => `Baca ${f(p.file_path || p.path) || '.'}`,
     read_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
     file_read: () => `Baca file ${f(p.path || p.Path)}`,
     fs_read: () => `Baca file ${f(p.path || p.Path)}`,
     view_file: () => `Baca file ${f(p.Path || p.AbsolutePath || p.path)}`,
+    write: () => `Tulis file ${f(p.file_path || p.path)}`,
     write_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
     file_write: () => `Tulis file ${f(p.path || p.Path)}`,
     fs_write: () => `Tulis file ${f(p.path || p.Path)}`,
     write_to_file: () => `Tulis file ${f(p.Path || p.TargetFile || p.path)}`,
+    edit: () => `Edit file ${f(p.file_path || p.path)}`,
+    apply_patch: () => 'Terapkan patch multi-file',
+    workspace_undo: () => `Rollback file ${f(p.path || p.file_path)}`,
     replace_file_content: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
     edit_file: () => `Edit file ${f(p.Path || p.TargetFile || p.path)}`,
     file_edit: () => `Edit file ${f(p.path || p.Path)}`,
@@ -736,8 +745,11 @@ function toolLabel(name, p = {}, fallbackTitle = '') {
     file_list: () => `Lihat isi folder ${f(p.path || p.Path) || '.'}`,
     grep_search: () => `Cari "${p.Query || p.Pattern || p.pattern || ''}"`,
     code_search: () => `Cari kode "${p.query || p.pattern || ''}"`,
+    code_intel: () => `Analisis kode (${p.action || 'LSP'}) ${f(p.path || p.file_path)}`,
+    lsp: () => `LSP (${p.action || 'info'}) ${f(p.path || p.file_path)}`,
     grep: () => `Cari "${p.pattern || p.query || ''}"`,
     glob: () => `Cari file "${p.pattern || p.path || ''}"`,
+    tool_search: () => `Cari tool "${p.query || ''}"`,
     search_web: () => `Cari di web: ${p.query || p.Query || ''}`,
     web_search: () => `Cari di web: ${p.query || p.Query || ''}`,
     read_url_content: () => `Buka ${p.Url || p.url || ''}`,
@@ -750,15 +762,22 @@ function toolLabel(name, p = {}, fallbackTitle = '') {
     ask_user: () => `Bertanya: ${p.question || ''}`,
     delegate_task: () => `Subagent ${p.role || 'general'}: ${p.task || ''}`,
     delegate_parallel_tasks: () => `Swarm paralel (${Array.isArray(p.tasks) ? p.tasks.length : 0} subagent)`,
+    list_agents: () => 'Lihat daftar subagent aktif',
+    send_message: () => `Kirim arahan ke subagent ${p.agent_id || ''}`,
+    wait_agent: () => `Menunggu subagent (${p.mode || 'any'})`,
+    interrupt_agent: () => `Hentikan subagent ${p.agent_id || ''}`,
+    swarm_post: () => `Posting SwarmBoard (${p.kind || 'status'})`,
+    swarm_read: () => 'Baca papan SwarmBoard',
+    manage_worktree: () => `Worktree (${p.action || 'list'})`,
     invoke_subagent: () => `Subagent: ${p.Role || p.TypeName || 'background'}`,
     run_workflow: () => `Workflow: ${p.Description || 'menjalankan alur kerja'}`,
     schedule: () => 'Menjadwalkan timer',
   };
   return (map[name] ? map[name]() : (fallbackTitle || name.replace(/_/g, ' '))).slice(0, 160);
 }
-const toolKind = (n) => /command|terminal|bash|shell|process_session|run_code|execute_code_rpc/.test(n) ? 'terminal'
-  : /write|edit|replace|patch|undo/.test(n) ? 'edit'
-  : /read|view|list|grep|glob|find|search_file|code_search|code_intel|extract_document|vision/.test(n) ? 'read'
+const toolKind = (n) => /command|terminal|bash|shell|job_|process_session|run_code|execute_code_rpc/.test(n) ? 'terminal'
+  : /^write$|^edit$|write_|edit_|replace|patch|undo/.test(n) ? 'edit'
+  : /^read$|^lsp$|read_|view|list_dir|file_list|grep|glob|find|search_file|code_search|code_intel|extract_document|vision|tool_search/.test(n) ? 'read'
   : /web|url|browser|http_request/.test(n) ? 'web'
   : /question|ask_user/.test(n) ? 'question' : 'tool';
 
@@ -902,7 +921,7 @@ async function runChatJob(job, slug, prompt, st) {
     job.emit({
       type: 'done', ok: !cancelled && r.status === 'SUCCESS', cancelled, timedOut,
       provider: prov,
-      answer, model: st.model, usage: r.usage || null,
+      answer, model: r.usedModel || st.model, usage: r.usage || null,
       durationSec: Math.round((Date.now() - started) / 1000),
       limit: lim ? { ...lim, resetIn: agy.extractResetIn(raw) } : null,
       needLogin: !cancelled && (
@@ -966,6 +985,15 @@ app.post('/api/chat/stream', upload.array('files', MAX_UPLOAD_FILES), async (req
           needLogin: true,
           provider: 'api',
           answer: 'Belum mengatur Base URL & API Key. Buka menu Akun → bagian API.',
+        });
+      }
+      if (!hermes.isApiModelAllowed(candidateModel)) {
+        cleanupTempFiles(req.files);
+        return ndjsonOnce(res, {
+          type: 'done',
+          ok: false,
+          provider: 'api',
+          answer: `Model "${candidateModel}" tidak masuk daftar model yang diizinkan. Pilih model yang tersedia di tab API atau atur lewat Akun → API.`,
         });
       }
     } else if (effectiveProvider === 'kiro') {
@@ -1242,18 +1270,57 @@ app.get('/api/kiro/login/status', requireAdmin, async (req, res) => {
 app.post('/api/kiro/login/cancel', requireAdmin, async (req, res) => res.json(await kiro.cancelKiroLogin()));
 app.post('/api/kiro/logout', requireAdmin, async (req, res) => res.json(await kiro.logoutKiro()));
 
-// ---------- KONFIGURASI PROVIDER API (Base URL + API Key — khusus admin) ----------
+// ---------- KONFIGURASI PROVIDER API (Default, Fallback Models, & Multi-Provider Cadangan — khusus admin) ----------
+function clearApiCaches() {
+  apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
+  apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
+}
+app.post('/api/custom-api/probe-models', requireAdmin, async (req, res) => {
+  const r = await hermes.probeAvailableModels(req.body || {});
+  if (!r.ok) return res.status(400).json(r);
+  res.json(r);
+});
 app.post('/api/custom-api/config', requireAdmin, async (req, res) => {
   const r = await hermes.updateApiConfig(req.body || {});
   if (!r.ok) return res.status(400).json(r);
-  apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
-  apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
+  clearApiCaches();
   res.json(r);
+});
+app.post('/api/custom-api/fallbacks', requireAdmin, (req, res) => {
+  const r = hermes.updateFallbackModels(req.body?.fallbackModels ?? req.body?.models ?? []);
+  if (!r.ok) return res.status(400).json(r);
+  clearApiCaches();
+  res.json(r);
+});
+app.post('/api/custom-api/providers', requireAdmin, async (req, res) => {
+  const { name, ...rest } = req.body || {};
+  const r = await hermes.upsertBackupProvider(name, rest);
+  if (!r.ok) return res.status(400).json(r);
+  clearApiCaches();
+  res.json(r);
+});
+app.delete('/api/custom-api/providers/:name', requireAdmin, (req, res) => {
+  const r = hermes.removeBackupProvider(req.params.name);
+  if (!r.ok) return res.status(400).json(r);
+  clearApiCaches();
+  res.json(r);
+});
+app.post('/api/custom-api/providers/reorder', requireAdmin, (req, res) => {
+  const { name, targetPos, order } = req.body || {};
+  const r = Array.isArray(order)
+    ? hermes.reorderBackupProviders(order)
+    : hermes.moveBackupProvider(name, targetPos);
+  if (!r.ok) return res.status(400).json(r);
+  clearApiCaches();
+  res.json(r);
+});
+app.post('/api/custom-api/health/reset', requireAdmin, (req, res) => {
+  hermes.clearModelHealthState();
+  res.json({ ok: true, status: hermes.getApiStatus(true) });
 });
 app.post('/api/custom-api/logout', requireAdmin, (req, res) => {
   const r = hermes.logoutApiConfig();
-  apiModelsCache = { email: undefined, at: 0, models: null, pending: null };
-  apiQuotaCache = { email: null, at: 0, usage: null, pending: null };
+  clearApiCaches();
   res.json(r);
 });
 
@@ -1657,4 +1724,12 @@ if (IDLE_MIN > 0) {
   });
 }
 
-app.listen(PORT, '0.0.0.0', () => console.log(`[server] AntiGPT + agybot logic di port ${PORT} | sandbox=${agy.SANDBOX_IMAGE} (agy dieksekusi di Docker) | auth=${process.env.AUTH_TOKEN ? '.env' : 'token sementara'} | admin=${ADMIN_ENABLED ? '.env' : 'nonaktif'} | idle-stop=${IDLE_MIN} mnt | prompt-timeout=idle ${agy.PROMPT_IDLE_MIN}m / max ${agy.PROMPT_MAX_MIN}m`));
+const server = app.listen(PORT, '0.0.0.0', () => console.log(`[server] AntiGPT + agybot logic di port ${PORT} | sandbox=${agy.SANDBOX_IMAGE} (agy dieksekusi di Docker) | auth=${process.env.AUTH_TOKEN ? '.env' : 'token sementara'} | admin=${ADMIN_ENABLED ? '.env' : 'nonaktif'} | idle-stop=${IDLE_MIN} mnt | prompt-timeout=idle ${agy.PROMPT_IDLE_MIN}m / max ${agy.PROMPT_MAX_MIN}m`));
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    try { agy.closeAllWarmSessions({ immediate: true }); } catch {}
+    try { server.close(); } catch {}
+    process.exit(0);
+  });
+}

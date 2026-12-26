@@ -196,6 +196,7 @@ export default function ChatInput({
           ref={taRef}
           className="ta"
           rows={1}
+          enterKeyHint="enter"
           placeholder={mic.error || (mic.recording ? 'Mendengarkan… (tap mic untuk berhenti)' : 'Tanya apa saja...')}
           value={text}
           onFocus={() => { setFocused(true); setExpanded(true); onPrepare?.('focus'); }}
@@ -207,7 +208,10 @@ export default function ChatInput({
             if (val.trim()) onPrepare?.('type');
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent?.isComposing) {
+              e.preventDefault();
+              submit();
+            }
           }}
         />
       </div>

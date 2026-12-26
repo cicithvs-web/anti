@@ -64,20 +64,44 @@ export const kiroLoginStatus = () => jfetch('/api/kiro/login/status');
 export const kiroLoginCancel = () => post('/api/kiro/login/cancel');
 export const kiroLogout = () => post('/api/kiro/logout');
 
-export async function customApiSaveConfig(payload) {
-  const r = await post('/api/custom-api/config', payload);
+function clearApiClientCaches() {
   try {
     sessionStorage.removeItem('models_cache_api_v1');
     sessionStorage.removeItem('quota_cache_api_v1');
   } catch {}
+}
+export async function customApiSaveConfig(payload) {
+  const r = await post('/api/custom-api/config', payload);
+  clearApiClientCaches();
   return r;
+}
+export const customApiProbeModels = (payload) => post('/api/custom-api/probe-models', payload);
+export async function customApiSaveFallbacks(fallbackModels) {
+  const r = await post('/api/custom-api/fallbacks', { fallbackModels });
+  clearApiClientCaches();
+  return r;
+}
+export async function customApiUpsertProvider(payload) {
+  const r = await post('/api/custom-api/providers', payload);
+  clearApiClientCaches();
+  return r;
+}
+export async function customApiDeleteProvider(name) {
+  const r = await jfetch(`/api/custom-api/providers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  clearApiClientCaches();
+  return r;
+}
+export async function customApiReorderProvider(name, targetPos) {
+  const r = await post('/api/custom-api/providers/reorder', { name, targetPos });
+  clearApiClientCaches();
+  return r;
+}
+export async function customApiResetHealth() {
+  return post('/api/custom-api/health/reset');
 }
 export async function customApiLogout() {
   const r = await post('/api/custom-api/logout');
-  try {
-    sessionStorage.removeItem('models_cache_api_v1');
-    sessionStorage.removeItem('quota_cache_api_v1');
-  } catch {}
+  clearApiClientCaches();
   return r;
 }
 export const resetChat = (chatId) => post('/api/chat/reset', { chatId });

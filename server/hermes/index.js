@@ -1,5 +1,5 @@
 /**
- * server/hermes/index.js — Entrypoint utama Provider `API` (Hermes × nroz) untuk AntiGPT.
+ * server/hermes/index.js — Entrypoint utama Provider `API` (DeepSeek Harness × Subagent v3 × Multi-Provider Fallback) untuk AntiGPT.
  */
 
 const fs = require("fs");
@@ -10,9 +10,18 @@ const {
   isConfigured,
   getAccountFingerprint,
   getApiStatus,
+  listProviders,
   updateApiConfig,
+  updateFallbackModels,
+  upsertBackupProvider,
+  removeBackupProvider,
+  moveBackupProvider,
+  reorderBackupProviders,
+  clearModelHealthState,
   logoutApiConfig,
   listApiModels,
+  isApiModelAllowed,
+  probeAvailableModels,
   getApiQuota
 } = require("./config");
 const {
@@ -24,21 +33,23 @@ const {
 } = require("./dbHelper");
 const { clearWorkspaceMemory } = require("./workspaceMemory");
 const { clearSessionTodos } = require("./tools/todo");
+const { clearBackgroundJobsForSession } = require("./tools/shell");
+const { clearActivatedBuiltinToolsForSession } = require("./tools/definitions");
+const { shutdownSessionClients } = require("./lib/lspManager");
+const { clearSessionApprovals } = require("./lib/toolHooks");
 const { apiPromptLive } = require("./agentLoop");
 
 function deleteApiSessionData(slugOrSessionId) {
   const raw = String(slugOrSessionId || "").replace(/^api-/, "");
   if (!raw) return 0;
   let removed = 0;
-  try {
-    removed += deleteSessionMemory(raw);
-  } catch (_) {}
-  try {
-    clearSessionTodos(raw);
-  } catch (_) {}
-  try {
-    removed += clearWorkspaceMemory(raw);
-  } catch (_) {}
+  try { removed += deleteSessionMemory(raw); } catch (_) {}
+  try { clearSessionTodos(raw); } catch (_) {}
+  try { clearBackgroundJobsForSession(raw); } catch (_) {}
+  try { clearActivatedBuiltinToolsForSession(raw); } catch (_) {}
+  try { clearSessionApprovals(raw); } catch (_) {}
+  try { shutdownSessionClients(raw); } catch (_) {}
+  try { removed += clearWorkspaceMemory(raw); } catch (_) {}
   return removed;
 }
 
@@ -89,9 +100,18 @@ module.exports = {
   isConfigured,
   getAccountFingerprint,
   getApiStatus,
+  listProviders,
   updateApiConfig,
+  updateFallbackModels,
+  upsertBackupProvider,
+  removeBackupProvider,
+  moveBackupProvider,
+  reorderBackupProviders,
+  clearModelHealthState,
   logoutApiConfig,
   listApiModels,
+  isApiModelAllowed,
+  probeAvailableModels,
   getApiQuota,
   apiPromptLive,
   deleteApiSessionData,

@@ -33,7 +33,7 @@ async function toolSaveSkill({ name, description, content, sessionId }) {
     });
     return (
       `✅ Keahlian baru '${res.name}' berhasil dipelajari dan disimpan!\n` +
-      `• Path: /home/AntiGPT/skills/${res.name}/SKILL.md\n` +
+      `• Path: /workspace/skills/${res.name}/SKILL.md\n` +
       `• Deskripsi: ${res.description}\n` +
       `Keahlian ini sekarang otomatis aktif di katalog skill-mu dan bisa dipanggil kapan saja dengan read_skill({"skill_name": "${res.name}"}).`
     );
