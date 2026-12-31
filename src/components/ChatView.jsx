@@ -1,6 +1,6 @@
 import { Children, createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  Archive, ArrowDown, Check, Copy, Download, File, Film, ImageOff, Maximize2, Music,
+  Archive, ArrowDown, Check, Clock, Copy, Download, File, Film, ImageOff, Maximize2, Music,
   Info, Lightbulb, MessageSquareWarning, AlertTriangle, OctagonAlert,
 } from 'lucide-react';
 import ThinkingProcess from './ThinkingProcess';
@@ -678,6 +678,62 @@ function UserBubbleText({ text }) {
 // Satu pesan. Di-memo: saat streaming hanya pesan terakhir (objeknya berubah) yang dirender ulang,
 // pesan lama tidak di-parse ulang oleh react-markdown.
 const MessageItem = memo(function MessageItem({ m, chatId, hasPendingQuestion, onOpenQuestion, onOpenImage, onPreviewFile }) {
+  const hasParts = m.role === 'assistant' && Array.isArray(m.parts) && m.parts.length > 0;
+
+  if (hasParts) {
+    const parts = m.parts;
+    const lastPart = parts[parts.length - 1];
+    const showTrailingStatus = Boolean(
+      m.streaming &&
+      lastPart?.type === 'text' &&
+      m.status &&
+      m.status !== 'Menulis jawaban…'
+    );
+
+    return (
+      <div className="msg msg-ai">
+        <div className="msg-ai-flow">
+          {parts.map((part, idx) => {
+            const isLast = idx === parts.length - 1;
+            const hasFollowingPart = idx < parts.length - 1;
+            if (part.type === 'process') {
+              return (
+                <ThinkingProcess
+                  key={part.id || `p-${idx}`}
+                  steps={part.steps || []}
+                  isLive={Boolean(m.streaming && isLast)}
+                  hasFollowingPart={hasFollowingPart}
+                  status={m.status}
+                  hasPendingQuestion={hasPendingQuestion}
+                  onOpenQuestion={onOpenQuestion}
+                />
+              );
+            }
+            const showCaret = Boolean(m.streaming && isLast && !showTrailingStatus && part.text);
+            return (
+              <div key={part.id || `t-${idx}`} className="bubble md">
+                <Markdown
+                  text={part.text}
+                  chatId={chatId}
+                  streaming={Boolean(m.streaming && isLast)}
+                  onOpenMedia={onOpenImage}
+                  onPreviewFile={onPreviewFile}
+                />
+                {showCaret ? <span className="caret" /> : null}
+              </div>
+            );
+          })}
+          {showTrailingStatus && (
+            <div className="proc-live-only">
+              <Clock size={15} className="pulse" />
+              <span className="shimmer">{m.status}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className={'msg ' + (m.role === 'user' ? 'msg-user' : 'msg-ai')}>
       {m.attachments?.length > 0 && (

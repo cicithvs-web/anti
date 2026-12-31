@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Terminal, FileText, FilePen, Globe, Wrench, Sparkles, Loader,
-  ChevronDown, ChevronRight, MessageCircleQuestion,
+  Terminal, FileText, FilePen, Globe, Wrench, Loader,
+  ChevronRight, MessageCircleQuestion, Clock,
 } from 'lucide-react';
 
 const ICON = {
@@ -17,64 +17,172 @@ export const fmtDur = (s) => (s == null ? '' : s < 60 ? `${Math.round(s)} dtk` :
 
 const cleanThought = (t) => String(t || '').replace(/\n{3,}/g, '\n\n').trim();
 
-// Timeline proses berpikir & pemakaian tool — terbuka saat AI memproses,
-// lalu otomatis menutup rapi begitu AI mulai menulis jawaban atau selesai (pilihan manual user tetap dihormati).
-export default function ThinkingProcess({ msg, hasPendingQuestion, onOpenQuestion }) {
-  const hasContent = Boolean(msg?.content && String(msg.content).trim());
-  const streaming = Boolean(msg?.streaming);
-  const [collapsed, setCollapsed] = useState(() => !streaming || hasContent);
+// Ambil 1 baris ringkasan ala aplikasi Claude dari isi thought / tool di dalam fase proses ini
+function firstThoughtHeadline(steps) {
+  for (const s of steps) {
+    if (s.kind !== 'think') continue;
+    const raw = cleanThought(s.text);
+    if (!raw) continue;
+    const line = raw
+      .split('\n')
+      .map((l) => l.replace(/^[\s#>*\-•]+/, '').replace(/\*\*|__|`/g, '').trim())
+      .find((l) => l.length > 0);
+    if (line) return line;
+  }
+  return '';
+}
+
+function summarizeProcess(steps, { isLive, liveStatus }) {
+  const runningTool = [...steps].reverse().find((s) => s.kind !== 'think' && s.status === 'running');
+  const tools = steps.filter((s) => s.kind !== 'think');
+  const thoughtHeadline = firstThoughtHeadline(steps);
+
+  if (isLive) {
+    if (runningTool) {
+      return {
+        label: runningTool.label || liveStatus || 'Menjalankan alat…',
+        countNote: tools.length > 1 ? `${tools.length} langkah` : '',
+        Icon: ICON[runningTool.kind] || Wrench,
+        spinning: true,
+      };
+    }
+    const latestThought = [...steps].reverse().find((s) => s.kind === 'think' && cleanThought(s.text));
+    const liveHeadline = latestThought ? firstThoughtHeadline([latestThought]) : '';
+    return {
+      label: liveHeadline || liveStatus || 'Berpikir…',
+      countNote: tools.length > 0 ? `${tools.length} langkah` : '',
+      Icon: Clock,
+      spinning: false,
+    };
+  }
+
+  // Selesai / sudah dilipat: persis gaya 1 baris Claude
+  if (!thoughtHeadline && tools.length === 1) {
+    const only = tools[0];
+    return {
+      label: only.label || 'Langkah selesai',
+      countNote: only.duration != null ? fmtDur(only.duration) : '',
+      Icon: ICON[only.kind] || Wrench,
+      spinning: false,
+    };
+  }
+
+  if (thoughtHeadline) {
+    return {
+      label: thoughtHeadline,
+      countNote: tools.length > 0 ? `${tools.length} langkah` : '',
+      Icon: Clock,
+      spinning: false,
+    };
+  }
+
+  if (tools.length > 1) {
+    const lastTool = tools[tools.length - 1];
+    return {
+      label: lastTool.label || 'Proses selesai',
+      countNote: `${tools.length} langkah`,
+      Icon: ICON[lastTool.kind] || Clock,
+      spinning: false,
+    };
+  }
+
+  return {
+    label: 'Proses berpikir',
+    countNote: '',
+    Icon: Clock,
+    spinning: false,
+  };
+}
+
+// Blok proses berpikir & pemakaian tool bergaya Claude:
+// - Mendukung mode fase kronologis (`steps` + `isLive` + `hasFollowingPart`)
+// - Tetap kompatibel penuh dengan pesan lama yang hanya mengirim prop `msg`
+export default function ThinkingProcess({
+  msg,
+  steps: propSteps,
+  isLive: propIsLive,
+  hasFollowingPart: propHasFollowing,
+  status: propStatus,
+  hasPendingQuestion,
+  onOpenQuestion,
+}) {
+  const isPartMode = Array.isArray(propSteps);
+  const steps = isPartMode ? propSteps : (msg?.steps || []);
+  const liveStatus = isPartMode ? propStatus : msg?.status;
+  const isLive = isPartMode
+    ? Boolean(propIsLive)
+    : Boolean(msg?.streaming) && !Boolean(msg?.content && String(msg.content).trim());
+  const hasFollowing = isPartMode
+    ? Boolean(propHasFollowing)
+    : Boolean(msg?.content && String(msg.content).trim());
+
+  const hasWaitingQ = Boolean(
+    hasPendingQuestion &&
+    steps.some((s) => (s.tool === 'ask_question' || s.tool === 'ask_user') && s.status === 'running')
+  );
+
+  // Fase yang sedang aktif di bagian bawah terbuka otomatis; fase lama / setelah teks lanjut otomatis melipat jadi 1 baris rapi
+  const [collapsed, setCollapsed] = useState(() => (!isLive || hasFollowing) && !hasWaitingQ);
   const [expandedTool, setExpandedTool] = useState(null);
   const userToggledRef = useRef(false);
-  const prevRef = useRef({ streaming, hasContent });
+  const prevRef = useRef({ isLive, hasFollowing, hasWaitingQ });
 
   useEffect(() => {
     const prev = prevRef.current;
-    prevRef.current = { streaming, hasContent };
-    if (userToggledRef.current) return;
-    // Tutup otomatis begitu jawaban mulai ditulis atau saat giliran selesai
-    if ((!prev.hasContent && hasContent) || (prev.streaming && !streaming)) {
-      setCollapsed(true);
+    prevRef.current = { isLive, hasFollowing, hasWaitingQ };
+    if (hasWaitingQ && !prev.hasWaitingQ) {
+      setCollapsed(false);
+      return;
     }
-  }, [streaming, hasContent]);
+    if (userToggledRef.current) return;
+    if ((!prev.hasFollowing && hasFollowing) || (prev.isLive && !isLive)) {
+      setCollapsed(true);
+    } else if (!prev.isLive && isLive && !hasFollowing) {
+      setCollapsed(false);
+    }
+  }, [isLive, hasFollowing, hasWaitingQ]);
 
-  if (!msg) return null;
-  const steps = msg.steps || [];
+  if (!isPartMode && !msg) return null;
 
-  // Tidak ada langkah sama sekali
+  // Belum ada langkah sama sekali (awal mulai berpikir)
   if (steps.length === 0) {
-    if (!streaming || msg.content) return null;
+    if (!isLive) return null;
     return (
       <div className="proc-live-only">
-        <Sparkles size={15} className="pulse" />
-        <span className="shimmer">{msg.status || 'Berpikir…'}</span>
+        <Clock size={15} className="pulse" />
+        <span className="shimmer">{liveStatus || 'Berpikir…'}</span>
       </div>
     );
   }
 
-  const hasThoughtText = steps.some((s) => s.kind === 'think' && cleanThought(s.text));
-  const toolCount = steps.filter((s) => s.kind !== 'think').length;
-  const doneLabel = toolCount > 0
-    ? `${hasThoughtText ? 'Proses berpikir' : 'Proses'} · ${toolCount} langkah`
-    : (hasThoughtText ? 'Proses berpikir' : 'Proses');
+  const summary = summarizeProcess(steps, { isLive, liveStatus });
+  const HeadIcon = summary.Icon;
   const lastStep = steps[steps.length - 1];
   const lastRunning = lastStep && lastStep.kind !== 'think' && lastStep.status === 'running';
 
   return (
-    <div className="proc-inline">
+    <div className={'proc-inline' + (isLive ? ' live' : '')}>
       <button
         type="button"
-        className={'proc-head' + (streaming ? ' live' : '')}
+        className={'proc-head' + (isLive ? ' live' : '')}
         onClick={() => {
           userToggledRef.current = true;
           setCollapsed((c) => !c);
         }}
         aria-expanded={!collapsed}
       >
-        <Sparkles size={14} className={streaming ? 'pulse' : ''} />
-        <span className={'proc-head-text' + (streaming ? ' shimmer' : '')}>
-          {streaming ? (msg.status || 'Berpikir…') : doneLabel}
+        <span className="proc-head-ico">
+          {summary.spinning ? (
+            <Loader size={14} className="spin" />
+          ) : (
+            <HeadIcon size={15} className={isLive ? 'pulse' : ''} />
+          )}
         </span>
-        <ChevronDown size={15} className={'proc-chev' + (collapsed ? ' closed' : '')} />
+        <span className={'proc-head-text' + (isLive ? ' shimmer' : '')}>
+          {summary.label}
+        </span>
+        {summary.countNote && <span className="proc-head-count">· {summary.countNote}</span>}
+        <ChevronRight size={15} className={'proc-chev' + (collapsed ? '' : ' open')} />
       </button>
 
       {!collapsed && (
@@ -97,7 +205,7 @@ export default function ThinkingProcess({ msg, hasPendingQuestion, onOpenQuestio
             }
 
             const Ico = ICON[s.kind] || Wrench;
-            const waitingQ = s.tool === 'ask_question' && s.status === 'running' && hasPendingQuestion;
+            const waitingQ = (s.tool === 'ask_question' || s.tool === 'ask_user') && s.status === 'running' && hasPendingQuestion;
             const isOpen = expandedTool === s.id;
             const canClick = waitingQ || !!s.output;
 
@@ -128,10 +236,10 @@ export default function ThinkingProcess({ msg, hasPendingQuestion, onOpenQuestio
             );
           })}
 
-          {msg.streaming && !msg.content && !lastRunning && (
+          {isLive && !lastRunning && (
             <div className="proc-step proc-live">
-              <Sparkles size={13} className="pulse" />
-              <span className="shimmer">{msg.status || 'Berpikir…'}</span>
+              <Clock size={13} className="pulse" />
+              <span className="shimmer">{liveStatus || 'Berpikir…'}</span>
             </div>
           )}
         </div>

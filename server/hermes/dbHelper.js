@@ -38,6 +38,7 @@ function getDb() {
       transcript_json TEXT,
       attachments_json TEXT,
       steps_json TEXT,
+      parts_json TEXT,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_chat_memory_chat_id ON chat_memory (chat_id, id);
@@ -67,6 +68,13 @@ function getDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_knowledge_session ON knowledge_chunks (session_id);
   `);
+  // Migrasi ringan untuk DB lama yang belum memiliki kolom parts_json
+  try {
+    const cols = db.prepare(`PRAGMA table_info(chat_memory)`).all();
+    if (!cols.some((c) => c.name === "parts_json")) {
+      db.exec(`ALTER TABLE chat_memory ADD COLUMN parts_json TEXT`);
+    }
+  } catch (_) {}
   dbInstance = db;
   return db;
 }
@@ -82,13 +90,14 @@ function saveMemory(chatId, role, content, messageId = null, opts = {}) {
   const transcriptJson = !rawTr ? null : typeof rawTr === "string" ? rawTr : JSON.stringify(rawTr);
   const attachmentsJson = Array.isArray(opts?.attachments) && opts.attachments.length ? JSON.stringify(opts.attachments) : null;
   const stepsJson = Array.isArray(opts?.steps) && opts.steps.length ? JSON.stringify(opts.steps) : null;
+  const partsJson = Array.isArray(opts?.parts) && opts.parts.length ? JSON.stringify(opts.parts) : null;
   const createdAt = Number(opts?.createdAt) || Date.now();
 
   const stmt = db.prepare(`
-    INSERT INTO chat_memory (chat_id, role, content, tg_message_id, transcript_json, attachments_json, steps_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO chat_memory (chat_id, role, content, tg_message_id, transcript_json, attachments_json, steps_json, parts_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
-  const info = stmt.run(key, String(role), String(content ?? ""), messageId, transcriptJson, attachmentsJson, stepsJson, createdAt);
+  const info = stmt.run(key, String(role), String(content ?? ""), messageId, transcriptJson, attachmentsJson, stepsJson, partsJson, createdAt);
   return Number(info.lastInsertRowid);
 }
 
@@ -120,7 +129,7 @@ function getAllSessionRows(chatId) {
   const db = getDb();
   const key = normalizeSessionKey(chatId);
   return db
-    .prepare(`SELECT id, role, content, transcript_json, attachments_json, steps_json, created_at FROM chat_memory WHERE chat_id = ? ORDER BY id ASC`)
+    .prepare(`SELECT id, role, content, transcript_json, attachments_json, steps_json, parts_json, created_at FROM chat_memory WHERE chat_id = ? ORDER BY id ASC`)
     .all(key);
 }
 
@@ -236,6 +245,7 @@ function parseApiTranscriptMessages(chatId, sessionDir = "") {
               content: String(rec.content || ""),
               ...(Array.isArray(rec.attachments) && rec.attachments.length ? { attachments: rec.attachments } : {}),
               ...(Array.isArray(rec.steps) && rec.steps.length ? { steps: rec.steps } : {}),
+              ...(Array.isArray(rec.parts) && rec.parts.length ? { parts: rec.parts } : {}),
               fromHistory: true,
               createdAt: ts || null
             });
@@ -251,12 +261,19 @@ function parseApiTranscriptMessages(chatId, sessionDir = "") {
     if (ts > lastStepTs) lastStepTs = ts;
     const attachments = safeJsonParse(r.attachments_json, null);
     const steps = safeJsonParse(r.steps_json, null);
+    const parts = safeJsonParse(r.parts_json, null);
     return {
       id: `${r.role === "user" ? "u" : "a"}-${r.id}`,
       role: r.role === "user" ? "user" : "assistant",
       content: String(r.content || ""),
       ...(Array.isArray(attachments) && attachments.length ? { attachments } : {}),
-      ...(r.role !== "user" ? { steps: Array.isArray(steps) ? steps : [], fromHistory: true } : {}),
+      ...(r.role !== "user"
+        ? {
+            steps: Array.isArray(steps) ? steps : [],
+            ...(Array.isArray(parts) && parts.length ? { parts } : {}),
+            fromHistory: true
+          }
+        : {}),
       createdAt: ts || null
     };
   });

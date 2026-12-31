@@ -836,6 +836,35 @@ export function parseKiroTranscriptMessages(sessionId, sessionDir, { toolLabel, 
   let lastStepTs = 0;
   let seq = 0;
 
+  const pushProcessStep = (ai, item) => {
+    ai.steps.push(item);
+    const last = ai.parts[ai.parts.length - 1];
+    if (last && last.type === 'process') {
+      last.steps.push(item);
+    } else {
+      ai.parts.push({ id: `kproc-${ai.parts.length}`, type: 'process', steps: [item] });
+    }
+  };
+
+  const pushTextPart = (ai, piece) => {
+    const str = String(piece || '');
+    if (!str.trim()) return;
+    if (ai.content && !ai.content.endsWith('\n\n') && !str.startsWith('\n')) {
+      ai.content += '\n\n' + str;
+    } else {
+      ai.content += str;
+    }
+    const last = ai.parts[ai.parts.length - 1];
+    if (last && last.type === 'text') {
+      last.text = (!last.text.endsWith('\n\n') && !str.startsWith('\n'))
+        ? `${last.text}\n\n${str}`
+        : `${last.text}${str}`;
+    } else {
+      const cleaned = str.replace(/^\n+/, '');
+      if (cleaned) ai.parts.push({ id: `ktxt-${ai.parts.length}`, type: 'text', text: cleaned });
+    }
+  };
+
   const flushAi = () => {
     if (!currentAi) return;
     const toolIndices = [];
@@ -875,6 +904,7 @@ export function parseKiroTranscriptMessages(sessionId, sessionDir, { toolLabel, 
         role: 'assistant',
         content: '',
         steps: [],
+        parts: [],
         fromHistory: true,
         createdAt: ts || null,
       };
@@ -888,12 +918,13 @@ export function parseKiroTranscriptMessages(sessionId, sessionDir, { toolLabel, 
           role: 'assistant',
           content: '',
           steps: [],
+          parts: [],
           fromHistory: true,
           createdAt: ts || null,
         };
       }
       if (p.operationType === 'Thought' && typeof p.content === 'string' && p.content.trim()) {
-        currentAi.steps.push({
+        pushProcessStep(currentAi, {
           id: rec.id || `kthink-${++seq}`,
           kind: 'think',
           label: 'Berpikir',
@@ -901,12 +932,7 @@ export function parseKiroTranscriptMessages(sessionId, sessionDir, { toolLabel, 
           status: 'done',
         });
       } else if (typeof p.content === 'string' && p.content.trim()) {
-        const piece = p.content;
-        if (currentAi.content && !currentAi.content.endsWith('\n\n') && !piece.startsWith('\n')) {
-          currentAi.content += '\n\n' + piece;
-        } else {
-          currentAi.content += piece;
-        }
+        pushTextPart(currentAi, p.content);
       }
       continue;
     }
@@ -914,7 +940,7 @@ export function parseKiroTranscriptMessages(sessionId, sessionDir, { toolLabel, 
     if ((p.type === 'tool_use' || p.type === 'tool_call') && currentAi) {
       const name = p.name || p.toolName || 'tool';
       const params = p.input || p.args || {};
-      currentAi.steps.push({
+      pushProcessStep(currentAi, {
         id: rec.id || p.id || `ktool-${++seq}`,
         kind: toolKind ? toolKind(name) : 'tool',
         tool: name,

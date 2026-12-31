@@ -4,6 +4,15 @@ const KEY = 'chats_v1';
 const SAVE_INTERVAL = 1000; // simpan paling sering 1x per detik (bukan tiap potongan teks stream)
 export const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
+function compactStep(s, aggressive) {
+  let next = s;
+  if (next.output) next = { ...next, output: null };
+  if (aggressive && next.text && next.text.length > 400) {
+    next = { ...next, text: next.text.slice(0, 400) + '…' };
+  }
+  return next;
+}
+
 // Kurangi ukuran sebelum disimpan: output tool (bisa 1.5KB per langkah) hanya dipertahankan
 // untuk beberapa pesan terakhir per chat. Mode agresif (saat QuotaExceeded) juga memangkas teks berpikir lama.
 function compact(chats, aggressive = false) {
@@ -13,17 +22,22 @@ function compact(chats, aggressive = false) {
     return {
       ...chat,
       messages: (chat.messages || []).map((m, i) => {
-        if (!m.steps?.length || i >= n - KEEP) return m;
+        if (i >= n - KEEP) return m;
+        const hasSteps = Boolean(m.steps?.length);
+        const hasParts = Boolean(m.parts?.length);
+        if (!hasSteps && !hasParts) return m;
         return {
           ...m,
-          steps: m.steps.map(s => {
-            let next = s;
-            if (next.output) next = { ...next, output: null };
-            if (aggressive && next.text && next.text.length > 400) {
-              next = { ...next, text: next.text.slice(0, 400) + '…' };
-            }
-            return next;
-          }),
+          ...(hasSteps ? { steps: m.steps.map((s) => compactStep(s, aggressive)) } : {}),
+          ...(hasParts
+            ? {
+                parts: m.parts.map((p) =>
+                  p.type === 'process' && Array.isArray(p.steps)
+                    ? { ...p, steps: p.steps.map((s) => compactStep(s, aggressive)) }
+                    : p
+                ),
+              }
+            : {}),
         };
       }),
     };

@@ -336,6 +336,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
 
   const traceSteps = [];
   const uiSteps = [];
+  const uiParts = [];
   let thoughtSeq = 0;
   let toolSeq = 0;
   let lastEmittedKind = null;
@@ -358,9 +359,51 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
 
   const pushOrUpdateUiStep = (stepObj) => {
     const idx = uiSteps.findIndex((s) => s.id === stepObj.id);
-    if (idx >= 0) uiSteps[idx] = { ...uiSteps[idx], ...stepObj };
-    else uiSteps.push(stepObj);
+    const merged = idx >= 0 ? { ...uiSteps[idx], ...stepObj } : { ...stepObj };
+    if (idx >= 0) uiSteps[idx] = merged;
+    else uiSteps.push(merged);
+
+    for (let i = uiParts.length - 1; i >= 0; i--) {
+      if (uiParts[i].type !== "process") continue;
+      const k = uiParts[i].steps.findIndex((s) => s.id === stepObj.id);
+      if (k >= 0) {
+        uiParts[i].steps[k] = merged;
+        return;
+      }
+    }
+    const last = uiParts[uiParts.length - 1];
+    if (last && last.type === "process") {
+      last.steps.push(merged);
+    } else {
+      uiParts.push({ id: `aproc-${uiParts.length}`, type: "process", steps: [merged] });
+    }
   };
+
+  const appendUiPartText = (piece) => {
+    const str = String(piece || "");
+    if (!str) return;
+    const last = uiParts[uiParts.length - 1];
+    if (last && last.type === "text") {
+      last.text += str;
+    } else {
+      const cleaned = str.replace(/^\n+/, "");
+      if (cleaned) uiParts.push({ id: `atxt-${uiParts.length}`, type: "text", text: cleaned });
+    }
+  };
+
+  const redactUiParts = () =>
+    uiParts.map((p) =>
+      p.type === "text"
+        ? { ...p, text: redactSecrets(p.text) }
+        : {
+            ...p,
+            steps: p.steps.map((s) => ({
+              ...s,
+              ...(s.text ? { text: redactSecrets(s.text) } : {}),
+              ...(s.output ? { output: redactSecrets(s.output) } : {})
+            }))
+          }
+    );
 
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
@@ -468,6 +511,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
               const outPiece = needsSep ? `\n\n${cDelta}` : cDelta;
               assistantContent += cDelta;
               accumulatedAnswer += outPiece;
+              appendUiPartText(cDelta);
               lastEmittedKind = "text";
               emittedDeltaThisAttempt = true;
               emit({ kind: "delta", text: outPiece });
@@ -565,6 +609,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
           const outPiece = needsSep ? `\n\n${fbContent}` : fbContent;
           assistantContent = fbContent;
           accumulatedAnswer += outPiece;
+          appendUiPartText(fbContent);
           lastEmittedKind = "text";
           emit({ kind: "delta", text: outPiece });
         }
@@ -717,6 +762,7 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
       } else if (loopCheck.status === "abort") {
         const stopNote = `\n\n⚠️ *Anti-Doom-Loop Guard*: Pengerjaan dihentikan otomatis karena ${loopCheck.reason}`;
         accumulatedAnswer = accumulatedAnswer ? `${accumulatedAnswer}${stopNote}` : stopNote.trim();
+        appendUiPartText(stopNote);
         emit({ kind: "delta", text: stopNote });
         saveTurnCheckpoint(sessionId, {
           status: "doom_loop",
@@ -742,11 +788,13 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
     if (isCancelled()) {
       const partial = redactSecrets(accumulatedAnswer.trim());
       if (partial || traceSteps.length) {
+        const safeParts = redactUiParts();
         saveMemory(sessionId, "assistant", partial || "(Dihentikan pengguna)", null, {
           transcript: buildTranscript(),
-          steps: uiSteps
+          steps: uiSteps,
+          parts: safeParts
         });
-        appendRawLog(sessionId, "assistant", partial || "(Dihentikan pengguna)", { steps: uiSteps });
+        appendRawLog(sessionId, "assistant", partial || "(Dihentikan pengguna)", { steps: uiSteps, parts: safeParts });
         saveTurnCheckpoint(sessionId, {
           status: "stopped",
           userRequest: userVisibleText,
@@ -774,12 +822,14 @@ async function apiPromptLive(slug, rawPrompt, requestedModel, existingApiSession
     }
 
     const finalText = redactSecrets(accumulatedAnswer.trim()) || "(Selesai)";
+    const safeParts = redactUiParts();
     clearTurnCheckpoint(sessionId);
     saveMemory(sessionId, "assistant", finalText, null, {
       transcript: buildTranscript(),
-      steps: uiSteps
+      steps: uiSteps,
+      parts: safeParts
     });
-    appendRawLog(sessionId, "assistant", finalText, { steps: uiSteps });
+    appendRawLog(sessionId, "assistant", finalText, { steps: uiSteps, parts: safeParts });
     saveTurnTrace(sessionId, {
       status: "done",
       userRequest: userVisibleText,

@@ -17,6 +17,9 @@ import ImageLightbox from './components/ImageLightbox';
 import LibraryView from './components/LibraryView';
 import { isEditableImage } from './services/imageEdit';
 import { installNativeImeBridge } from './utils/nativeIme';
+import {
+  applyThoughtToParts, applyStepToParts, applyDeltaToParts, appendFooterToParts, finalizePartsOnDone,
+} from './utils/messageParts';
 import { useChats, newId } from './hooks/useChats';
 import {
   apiStatus, authCheck, AUTH_EVENT, startChatStream, resumeChatStream, formatDone,
@@ -561,7 +564,7 @@ export default function App() {
         lastSeq = ev.seq;
         try { window.AntiGPTNative?.updateJobSeq?.(id, lastSeq); } catch {}
       }
-      if (needReset) { needReset = false; clearChatQuestion(id); upd(() => ({ content: '', steps: [] })); }
+      if (needReset) { needReset = false; clearChatQuestion(id); upd(() => ({ content: '', steps: [], parts: [] })); }
       if (ev.type === 'uploads') {
         // tempel lokasi file di server ke lampiran pesan user (urutan sama dengan saat dikirim)
         storeUpdateLastUserMessage(id, m => {
@@ -586,7 +589,8 @@ export default function App() {
         const k = steps.findIndex(s => s.id === ev.id);
         if (k >= 0) steps[k] = { ...steps[k], text: (steps[k].text || '') + ev.text };
         else steps.push({ id: ev.id, kind: 'think', label: 'Berpikir', text: ev.text, status: 'running' });
-        return { steps, status: 'Berpikir…' };
+        const parts = applyThoughtToParts(m.parts, { id: ev.id, text: ev.text });
+        return { steps, parts, status: 'Berpikir…' };
       });
       else if (ev.type === 'step') {
         const st = ev.step.status === 'running' ? ev.step.label : 'Berpikir…';
@@ -594,7 +598,8 @@ export default function App() {
           const steps = (m.steps || []).map(s => (s.kind === 'think' && s.status === 'running' ? { ...s, status: 'done' } : s));
           const k = steps.findIndex(s => s.id === ev.step.id);
           if (k >= 0) steps[k] = { ...steps[k], ...ev.step }; else steps.push(ev.step);
-          return { steps, status: st };
+          const parts = applyStepToParts(m.parts, ev.step);
+          return { steps, parts, status: st };
         });
         updMeta({ jobStatus: 'running', jobDetail: st });
       } else if (ev.type === 'question' && ev.question) {
@@ -607,13 +612,18 @@ export default function App() {
         upd(() => ({ status: 'Berpikir…' }));
         updMeta({ jobStatus: 'running', jobDetail: 'Berpikir…' });
       } else if (ev.type === 'delta') {
-        upd(m => ({ content: (m.content || '') + ev.text, status: 'Menulis jawaban…' }));
+        upd(m => ({
+          content: (m.content || '') + ev.text,
+          parts: applyDeltaToParts(m.parts, ev.text),
+          status: 'Menulis jawaban…',
+        }));
         updMeta({ jobStatus: 'running', jobDetail: 'Menulis jawaban…' });
       }
     };
 
     const markCancelled = () => upd(m => ({
       content: m.content ? m.content + '\n\n⏹️ Proses dibatalkan.' : '⏹️ Proses dibatalkan.',
+      parts: appendFooterToParts(m.parts, '⏹️ Proses dibatalkan.'),
       streaming: false, status: 'Dibatalkan', cancelled: true,
       durationSec: m.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000),
     }));
@@ -638,17 +648,30 @@ export default function App() {
       if (res.none) {
         upd(m => ({
           content: m.content || 'Proses sebelumnya terputus. Kirim ulang pesan untuk melanjutkan.',
+          parts: m.content
+            ? finalizePartsOnDone(m.parts, { finalText: m.content })
+            : appendFooterToParts(m.parts, 'Proses sebelumnya terputus. Kirim ulang pesan untuk melanjutkan.'),
           streaming: false, status: 'Proses terputus',
         }));
         return;
       }
       if (res.done.cancelled) { markCancelled(); return; }
       const reply = formatDone(res.done);
-      upd(m => ({ content: reply.text, streaming: false, durationSec: reply.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000) }));
+      upd(m => ({
+        content: reply.text,
+        parts: finalizePartsOnDone(m.parts, { finalText: reply.text, done: res.done }),
+        streaming: false,
+        durationSec: reply.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000),
+      }));
     } catch (err) {
       if (signal.aborted && signal.reason === 'detach') return;
       if (err.name === 'AbortError') markCancelled();
-      else upd(m => ({ content: (m.content ? m.content + '\n\n' : '') + 'Error: ' + err.message, streaming: false, durationSec: Math.round((Date.now() - (m.startedAt || t0)) / 1000) }));
+      else upd(m => ({
+        content: (m.content ? m.content + '\n\n' : '') + 'Error: ' + err.message,
+        parts: appendFooterToParts(m.parts, 'Error: ' + err.message),
+        streaming: false,
+        durationSec: Math.round((Date.now() - (m.startedAt || t0)) / 1000),
+      }));
     } finally {
       if (abortRef.current.get(id)?.controller === controller) abortRef.current.delete(id);
       if (!(signal.aborted && signal.reason === 'detach')) {
@@ -822,8 +845,8 @@ export default function App() {
       updateAdminChatState(id, c => ({ ...c, jobStatus: 'running', jobDetail: 'Menyiapkan…', jobStartedAt: Date.now() }));
     }
     storeAddMessage(id, userMsg, isServer);
-    // placeholder jawaban AI: diisi bertahap oleh stream (langkah proses + teks)
-    storeAddMessage(id, { role: 'assistant', content: '', steps: [], streaming: true, status: 'Menyiapkan…', startedAt: Date.now() }, isServer);
+    // placeholder jawaban AI: diisi bertahap oleh stream (langkah proses + teks kronologis)
+    storeAddMessage(id, { role: 'assistant', content: '', steps: [], parts: [], streaming: true, status: 'Menyiapkan…', startedAt: Date.now() }, isServer);
     await followJob(id, (signal, onEvent) => startChatStream({ chatId: id, provider: useProvider, model: useModel, text, files, signal }, onEvent), { isServer, title: chatTitle });
   }
 

@@ -177,6 +177,35 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
   let pendingToolSteps = [];
   let lastStepTs = 0;
 
+  const pushProcessStep = (ai, item) => {
+    ai.steps.push(item);
+    const last = ai.parts[ai.parts.length - 1];
+    if (last && last.type === 'process') {
+      last.steps.push(item);
+    } else {
+      ai.parts.push({ id: `proc-${ai.parts.length}`, type: 'process', steps: [item] });
+    }
+  };
+
+  const pushTextPart = (ai, piece) => {
+    const str = String(piece || '');
+    if (!str.trim()) return;
+    if (ai.content && !ai.content.endsWith('\n\n') && !str.startsWith('\n')) {
+      ai.content += '\n\n' + str;
+    } else {
+      ai.content += str;
+    }
+    const last = ai.parts[ai.parts.length - 1];
+    if (last && last.type === 'text') {
+      last.text = (!last.text.endsWith('\n\n') && !str.startsWith('\n'))
+        ? `${last.text}\n\n${str}`
+        : `${last.text}${str}`;
+    } else {
+      const cleaned = str.replace(/^\n+/, '');
+      if (cleaned) ai.parts.push({ id: `txt-${ai.parts.length}`, type: 'text', text: cleaned });
+    }
+  };
+
   const flushAi = () => {
     if (!currentAi) return;
     // Hemat payload untuk giliran yang punya puluhan/ratusan tool: pertahankan output untuk 25 tool terakhir
@@ -215,6 +244,7 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
         role: 'assistant',
         content: '',
         steps: [],
+        parts: [],
         fromHistory: true,
         createdAt: ts || null,
       };
@@ -229,12 +259,13 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
           role: 'assistant',
           content: '',
           steps: [],
+          parts: [],
           fromHistory: true,
           createdAt: ts || null,
         };
       }
       if (step.thinking && String(step.thinking).trim()) {
-        currentAi.steps.push({
+        pushProcessStep(currentAi, {
           id: `think-${step.step_index}`,
           kind: 'think',
           label: 'Berpikir',
@@ -255,17 +286,12 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
             duration: null,
             output: null,
           };
-          currentAi.steps.push(item);
+          pushProcessStep(currentAi, item);
           pendingToolSteps.push(item);
         });
       }
       if (step.content && String(step.content).trim()) {
-        const piece = String(step.content);
-        if (currentAi.content && !currentAi.content.endsWith('\n\n') && !piece.startsWith('\n')) {
-          currentAi.content += '\n\n' + piece;
-        } else {
-          currentAi.content += piece;
-        }
+        pushTextPart(currentAi, String(step.content));
       }
       continue;
     }
@@ -287,12 +313,13 @@ export function parseTranscriptMessages(brainDir, conversationId, sessionDir, { 
           role: 'assistant',
           content: '',
           steps: [],
+          parts: [],
           fromHistory: true,
           createdAt: ts || null,
         };
       }
       const errText = `❌ ${String(step.content).trim()}`;
-      currentAi.content = currentAi.content ? `${currentAi.content}\n\n${errText}` : errText;
+      pushTextPart(currentAi, errText);
     }
   }
 
