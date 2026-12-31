@@ -23,6 +23,8 @@ const BG_JOB_TTL_MS = 6 * 3600 * 1000;
 const DSH_BASH_DEFAULT_TIMEOUT_MS = Number(process.env.DSH_BASH_TIMEOUT_MS) || 120_000;
 const DSH_BASH_MAX_TIMEOUT_MS = Number(process.env.DSH_BASH_MAX_TIMEOUT_MS) || 600_000;
 const DSH_BASH_STREAM_CAP_CHARS = Number(process.env.DSH_BASH_MAX_OUTPUT_CHARS) || 16_000;
+const JOB_OUTPUT_MAX_WAIT_MS = Number(process.env.DSH_JOB_WAIT_MAX_MS) || 180_000;
+const JOB_SILENT_WARN_SEC = Number(process.env.DSH_JOB_SILENT_WARN_SEC) || 180;
 
 function pruneBackgroundJobs() {
   const now = Date.now();
@@ -347,6 +349,8 @@ async function toolBash({
     errPath: handle.errPath,
     exitPath: handle.exitPath,
     startedAt: Date.now(),
+    lastOutputAt: Date.now(),
+    emptyWaitCount: 0,
     command: toHostPathPreview(command),
     description: description ? String(description).trim().slice(0, 120) : "",
     cwd: resolvedWorkdir,
@@ -481,7 +485,11 @@ async function toolJobOutput({
           : timeout_seconds !== undefined
             ? Number(timeout_seconds) * 1000
             : 60_000;
-    const boundedWaitMs = Math.min(Math.max(Number.isFinite(rawWaitMs) ? rawWaitMs : 60_000, 200), DSH_BASH_MAX_TIMEOUT_MS);
+    const prevEmpty = Number(job.emptyWaitCount || 0);
+    // Batasi tunggu per panggilan agar tetap responsif; jika sudah berulang kali 0 output, pakai interval 60 dtk agar hemat ronde tapi tetap cepat tanggap
+    const waitCapMs =
+      prevEmpty >= 3 ? Math.min(JOB_OUTPUT_MAX_WAIT_MS, 60_000) : JOB_OUTPUT_MAX_WAIT_MS;
+    const boundedWaitMs = Math.min(Math.max(Number.isFinite(rawWaitMs) ? rawWaitMs : 60_000, 200), waitCapMs);
     const start = Date.now();
     while (!fs.existsSync(job.exitPath) && Date.now() - start < boundedWaitMs) {
       if (typeof shouldAbort === "function" && shouldAbort()) {
@@ -513,6 +521,14 @@ async function toolJobOutput({
     newStderr = errSlice.text;
   }
 
+  const hasNewOutput = Boolean(newStdout || newStderr);
+  if (hasNewOutput) {
+    job.lastOutputAt = Date.now();
+    job.emptyWaitCount = 0;
+  } else if (!finished) {
+    job.emptyWaitCount = Number(job.emptyWaitCount || 0) + 1;
+  }
+
   const outCap = capStreamTail(newStdout);
   const errCap = capStreamTail(newStderr);
   const truncated = outCap.truncated || errCap.truncated;
@@ -524,9 +540,18 @@ async function toolJobOutput({
   if (lines.length === 0) lines.push("(no new output)");
   if (truncated) lines.push(`[output truncated; full output: ${spillPath || "(unavailable)"}]`);
 
-  const elapsedSec = ((Date.now() - job.startedAt) / 1000).toFixed(1);
+  const now = Date.now();
+  const elapsedSec = ((now - job.startedAt) / 1000).toFixed(1);
   if (!finished) {
-    lines.push(`[status: running | elapsed: ${elapsedSec}s]`);
+    const silentSec = Math.round((now - (job.lastOutputAt || job.startedAt)) / 1000);
+    lines.push(`[status: running | elapsed: ${elapsedSec}s | silent: ${silentSec}s]`);
+    if (!hasNewOutput && (silentSec >= JOB_SILENT_WARN_SEC || (job.emptyWaitCount >= 3 && silentSec >= 60))) {
+      lines.push(
+        `[note: job ${cleanId} has had no new stdout/stderr for ${silentSec}s (${job.emptyWaitCount} empty checks). ` +
+          `If this is a legitimately long silent task (e.g. heavy build, compile, render, or training), verify it is still progressing (e.g. check process/CPU or target files) before deciding whether to keep waiting. ` +
+          `If it is likely hung, waiting for interactive input, or scanning huge folders (like node_modules), stop it with job_kill({"job_id":"${cleanId}"}) and re-run with a narrower/faster command.]`
+      );
+    }
   } else if (job.killed) {
     lines.push(`[status: killed | exit code: ${exitCode}]`);
   } else {
@@ -615,6 +640,8 @@ async function toolRunCommand({ command, cwd, workdir, sessionId, background, ru
         errPath: null,
         exitPath,
         startedAt: Date.now(),
+        lastOutputAt: Date.now(),
+        emptyWaitCount: 0,
         command: toHostPathPreview(command),
         description: "",
         cwd: effectiveCwd,
@@ -722,7 +749,7 @@ async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId, shoul
     return `❌ Job '${job_id}' tidak ditemukan. Job yang dikenal: ${sessionJobs.map(([id]) => id).join(", ") || "(kosong)"}`;
   }
 
-  const timeoutMs = Math.min(Math.max(Number(timeout_seconds) || 600, 5), 600) * 1000;
+  const timeoutMs = Math.min(Math.max(Number(timeout_seconds) || 120, 5), 180) * 1000;
   const start = Date.now();
   while (!fs.existsSync(job.exitPath) && Date.now() - start < timeoutMs) {
     if (typeof shouldAbort === "function" && shouldAbort()) {
@@ -732,9 +759,10 @@ async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId, shoul
   }
 
   if (!fs.existsSync(job.exitPath)) {
+    const elapsedSec = Math.round((Date.now() - job.startedAt) / 1000);
     return (
-      `⏱️ Job ${job_id} masih berjalan setelah ${Math.round(timeoutMs / 1000)} detik — menunggu dihentikan.\n` +
-      `Panggil lagi wait_command_output / job_output dengan timeout lebih panjang.`
+      `⏱️ Job ${job_id} masih berjalan setelah menunggu ${Math.round(timeoutMs / 1000)} detik (total ${elapsedSec}s).\n` +
+      `Jika memang tugas berat/panjang yang wajar, kamu bisa lanjut menunggu atau cek progres prosesnya; jika diduga macet tanpa output, hentikan dengan job_kill({"job_id":"${job_id}"}) lalu persempit perintahnya.`
     );
   }
   return toolCheckCommandOutput({ job_id, sessionId: sid });
