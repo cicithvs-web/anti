@@ -173,3 +173,11 @@ export const REHYPE_PLUGINS = [
     plainText: ['mermaid', 'math', 'text', 'txt', 'plaintext'],
   }],
 ];
+
+// Versi ringan saat teks sedang mengalir (streaming): tunda syntax highlighting
+// sampai blok/pesan selesai supaya render tetap mulus 60/120fps di blok kode panjang.
+export const REHYPE_PLUGINS_STREAM = [
+  rehypeRaw,
+  [rehypeSanitize, SANITIZE_SCHEMA],
+  [rehypeKatex, { strict: false, throwOnError: false }],
+];

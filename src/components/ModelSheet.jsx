@@ -1,11 +1,11 @@
 import { Check, RefreshCw, Lock, Unlock, SquarePen, X, KeyRound, Loader, ShieldCheck } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import BottomSheet from './BottomSheet';
 import RippleButton from './RippleButton.jsx';
 import { useLongPress } from '../hooks/useLongPress';
 import { PROVIDERS } from '../data/models';
 
-function ModelRow({ item, isSelected, isAdmin, onSelect, onLongPress }) {
+const ModelRow = memo(function ModelRow({ item, isSelected, isAdmin, onSelect, onLongPress }) {
   const lockedForUser = !!item.locked && !isAdmin;
   const handlers = useLongPress(
     () => onLongPress(item),
@@ -45,9 +45,9 @@ function ModelRow({ item, isSelected, isAdmin, onSelect, onLongPress }) {
       </div>
     </button>
   );
-}
+});
 
-export default function ModelSheet({
+export default memo(function ModelSheet({
   open,
   onClose,
   provider = 'agy',
@@ -386,4 +386,4 @@ export default function ModelSheet({
       )}
     </>
   );
-}
+});

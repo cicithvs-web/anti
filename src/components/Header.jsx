@@ -1,7 +1,8 @@
+import { memo } from 'react';
 import { Menu, SquarePen, ArrowLeft, RefreshCw } from 'lucide-react';
 import RippleButton from './RippleButton.jsx';
 
-export default function Header({ title, onMenu, onNewChat, onBack, onRefresh }) {
+export default memo(function Header({ title, onMenu, onNewChat, onBack, onRefresh }) {
   return (
     <header className="header">
       <RippleButton className="icon-btn" onClick={onMenu} aria-label="Menu">
@@ -24,4 +25,4 @@ export default function Header({ title, onMenu, onNewChat, onBack, onRefresh }) 
       )}
     </header>
   );
-}
+});

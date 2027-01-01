@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect } from 'react';
+import { memo, useRef, useState, useEffect } from 'react';
 import { Plus, Mic, ArrowUp, Square, X } from 'lucide-react';
 import RippleButton from './RippleButton.jsx';
 import useSpeechRecorder from '../hooks/useSpeechRecorder.js';
@@ -7,7 +7,7 @@ import AttachmentTray from './AttachmentTray.jsx';
 // Perintah lokal: tidak dikirim ke agy, langsung toggle rekam suara
 const RECORD_CMD = /^\/(record|voice)$/i;
 
-export default function ChatInput({
+export default memo(function ChatInput({
   isNewChat, modelName, attachments, attachError, onClearAttachError,
   onRemoveAttachment, onPreviewAttachment, onSend, onStop, onOpenAttach, onOpenModel, onPrepare, disabled,
 }) {
@@ -259,4 +259,4 @@ export default function ChatInput({
       </div>
     </div>
   );
-}
+});

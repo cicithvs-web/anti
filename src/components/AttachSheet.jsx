@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import { Camera, Image, FileUp } from 'lucide-react';
 import BottomSheet from './BottomSheet';
 import RippleButton from './RippleButton.jsx';
@@ -6,7 +6,7 @@ import { DEFAULT_UPLOAD_LIMITS } from '../data/models';
 import { cameraFileName } from '../services/imageEdit';
 
 // onPick(files, { source }) — source: 'camera' | 'photo' | 'file'
-export default function AttachSheet({ open, onClose, onPick, limits }) {
+export default memo(function AttachSheet({ open, onClose, onPick, limits }) {
   const cameraRef = useRef();
   const photoRef = useRef();
   const fileRef = useRef();
@@ -47,4 +47,4 @@ export default function AttachSheet({ open, onClose, onPick, limits }) {
       <div className="attach-hint">Maks {maxFiles} file · {maxMb} MB per kirim</div>
     </BottomSheet>
   );
-}
+});

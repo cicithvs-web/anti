@@ -1,18 +1,43 @@
-import { Children, createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Children, createContext, isValidElement, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive, ArrowDown, Check, Clock, Copy, Download, File, Film, ImageOff, Maximize2, Music,
   Info, Lightbulb, MessageSquareWarning, AlertTriangle, OctagonAlert,
 } from 'lucide-react';
-import ThinkingProcess from './ThinkingProcess';
+import ThinkingProcess, { fmtDur } from './ThinkingProcess';
 import MermaidDiagram from './MermaidDiagram';
-import FilePreviewModal from './FilePreviewModal';
 import ReactMarkdown from 'react-markdown';
 import 'katex/dist/katex.min.css';
-import { preprocessLatex, REMARK_PLUGINS, REHYPE_PLUGINS } from '../utils/markdownPlugins';
+import { preprocessLatex, REMARK_PLUGINS, REHYPE_PLUGINS, REHYPE_PLUGINS_STREAM } from '../utils/markdownPlugins';
 import { splitTextWithLinks } from '../utils/linkify';
 import { chatFileUrl, chatImageUrl, chatMediaUrl } from '../services/ai';
 import { FileCard, ImageThumb, keyOf } from './AttachmentTray.jsx';
-import ImageLightbox from './ImageLightbox.jsx';
+
+const FilePreviewModal = lazy(() => import('./FilePreviewModal'));
+const ImageLightbox = lazy(() => import('./ImageLightbox.jsx'));
+const EMPTY_GALLERY = [];
+
+async function copyTextToClipboard(text) {
+  const value = String(text ?? '');
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback untuk browser / WebView yang menolak Clipboard API
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = value;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const copied = document.execCommand('copy');
+  textarea.remove();
+  if (!copied) throw new Error('Clipboard tidak tersedia');
+  return true;
+}
 
 const InTableContext = createContext(false);
 const InlineProseContext = createContext(false);
@@ -221,7 +246,10 @@ function resolveImageSrc(src, chatId) {
 
 // Kumpulkan seluruh gambar di 1 pesan Markdown agar Lightbox mendukung navigasi galeri ◀ / ▶
 function extractMarkdownImages(text, chatId) {
-  const clean = String(text || '').replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, '');
+  const str = String(text || '');
+  if (!str.includes('![')) return EMPTY_GALLERY;
+  const clean = str.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, '');
+  if (!clean.includes('![')) return EMPTY_GALLERY;
   const list = [];
   const seen = new Set();
   const re = /!\[([^\]]*)\]\((?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\)/g;
@@ -240,7 +268,7 @@ function extractMarkdownImages(text, chatId) {
       downloadUrl: localName && chatId ? chatFileUrl(chatId, localName) : null,
     });
   }
-  return list;
+  return list.length ? list : EMPTY_GALLERY;
 }
 
 function safeMarkdownUrl(url) {
@@ -509,34 +537,7 @@ function CodeBlock({ children, lang = '', code = '' }) {
 
   async function handleCopy() {
     try {
-      if (navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(plainCode);
-        } catch {
-          // Gunakan fallback untuk browser yang menolak Clipboard API.
-          const textarea = document.createElement('textarea');
-          textarea.value = plainCode;
-          textarea.setAttribute('readonly', '');
-          textarea.style.position = 'fixed';
-          textarea.style.opacity = '0';
-          document.body.appendChild(textarea);
-          textarea.select();
-          const copied = document.execCommand('copy');
-          textarea.remove();
-          if (!copied) throw new Error('Clipboard tidak tersedia');
-        }
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = plainCode;
-        textarea.setAttribute('readonly', '');
-        textarea.style.position = 'fixed';
-        textarea.style.opacity = '0';
-        document.body.appendChild(textarea);
-        textarea.select();
-        const copied = document.execCommand('copy');
-        textarea.remove();
-        if (!copied) throw new Error('Clipboard tidak tersedia');
-      }
+      await copyTextToClipboard(plainCode);
       setStatus('copied');
     } catch {
       setStatus('error');
@@ -558,7 +559,7 @@ function CodeBlock({ children, lang = '', code = '' }) {
   );
 }
 
-function Markdown({ text, chatId, streaming = false, onOpenMedia, onPreviewFile }) {
+const Markdown = memo(function Markdown({ text, chatId, streaming = false, onOpenMedia, onPreviewFile }) {
   const processed = useMemo(() => preprocessLatex(text), [text]);
   const gallery = useMemo(() => extractMarkdownImages(text, chatId), [text, chatId]);
   const components = useMemo(() => ({
@@ -578,14 +579,46 @@ function Markdown({ text, chatId, streaming = false, onOpenMedia, onPreviewFile 
   return (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS}
+      rehypePlugins={streaming ? REHYPE_PLUGINS_STREAM : REHYPE_PLUGINS}
       components={components}
       urlTransform={safeMarkdownUrl}
     >
       {processed}
     </ReactMarkdown>
   );
-}
+});
+
+const AiMessageActions = memo(function AiMessageActions({ text, durationSec }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current); }, []);
+
+  const handleCopy = async () => {
+    try {
+      await copyTextToClipboard(text);
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1600);
+    } catch {}
+  };
+
+  return (
+    <div className="msg-ai-actions">
+      <button
+        type="button"
+        className={'msg-action-btn' + (copied ? ' copied' : '')}
+        onClick={handleCopy}
+        aria-label="Salin jawaban"
+        title="Salin jawaban"
+      >
+        {copied ? <Check size={14} /> : <Copy size={14} />}
+        <span>{copied ? 'Tersalin' : 'Salin'}</span>
+      </button>
+      {durationSec > 0 && <span className="msg-action-dur">{fmtDur(durationSec)}</span>}
+    </div>
+  );
+});
 
 // Lampiran pesan terkirim: gambar → thumbnail (tap = lightbox), video → kartu play (tap = putar di lightbox),
 // file teks/kode/PDF → tap buka pratinjau, selain itu → kartu file.
@@ -677,8 +710,10 @@ function UserBubbleText({ text }) {
 
 // Satu pesan. Di-memo: saat streaming hanya pesan terakhir (objeknya berubah) yang dirender ulang,
 // pesan lama tidak di-parse ulang oleh react-markdown.
-const MessageItem = memo(function MessageItem({ m, chatId, hasPendingQuestion, onOpenQuestion, onOpenImage, onPreviewFile }) {
+const MessageItem = memo(function MessageItem({ m, chatId, animate = false, hasPendingQuestion, onOpenQuestion, onOpenImage, onPreviewFile }) {
   const hasParts = m.role === 'assistant' && Array.isArray(m.parts) && m.parts.length > 0;
+  const settled = !m.streaming && !hasPendingQuestion;
+  const extraCls = (animate ? ' msg-animate' : '') + (settled ? ' msg-cv' : '');
 
   if (hasParts) {
     const parts = m.parts;
@@ -689,9 +724,13 @@ const MessageItem = memo(function MessageItem({ m, chatId, hasPendingQuestion, o
       m.status &&
       m.status !== 'Menulis jawaban…'
     );
+    const copyText = !m.streaming
+      ? (String(m.content || '').trim()
+        || parts.filter((p) => p.type === 'text' && p.text).map((p) => p.text).join('\n\n').trim())
+      : '';
 
     return (
-      <div className="msg msg-ai">
+      <div className={'msg msg-ai' + extraCls}>
         <div className="msg-ai-flow">
           {parts.map((part, idx) => {
             const isLast = idx === parts.length - 1;
@@ -729,13 +768,16 @@ const MessageItem = memo(function MessageItem({ m, chatId, hasPendingQuestion, o
               <span className="shimmer">{m.status}</span>
             </div>
           )}
+          {copyText && <AiMessageActions text={copyText} durationSec={m.durationSec} />}
         </div>
       </div>
     );
   }
 
+  const copyText = m.role === 'assistant' && !m.streaming ? String(m.content || '').trim() : '';
+
   return (
-    <div className={'msg ' + (m.role === 'user' ? 'msg-user' : 'msg-ai')}>
+    <div className={'msg ' + (m.role === 'user' ? 'msg-user' : 'msg-ai') + extraCls}>
       {m.attachments?.length > 0 && (
         <SentAttachments items={m.attachments} chatId={chatId} onOpenImage={onOpenImage} onPreviewFile={onPreviewFile} />
       )}
@@ -747,13 +789,14 @@ const MessageItem = memo(function MessageItem({ m, chatId, hasPendingQuestion, o
           ? <div className="bubble"><UserBubbleText text={m.content} /></div>
           : <div className="bubble md"><Markdown text={m.content} chatId={chatId} streaming={!!m.streaming} onOpenMedia={onOpenImage} onPreviewFile={onPreviewFile} />{m.streaming && m.content ? <span className="caret" /> : null}</div>
       )}
+      {copyText && <AiMessageActions text={copyText} durationSec={m.durationSec} />}
     </div>
   );
 });
 
 const NEAR_BOTTOM_PX = 80;
 
-export default function ChatView({ messages, chatId, hasPendingQuestion, onOpenQuestion }) {
+export default memo(function ChatView({ messages, chatId, hasPendingQuestion, onOpenQuestion }) {
   const boxRef = useRef(null);
   const viewRef = useRef(null);
   const stickRef = useRef(true);     // auto-scroll hanya kalau user memang di (dekat) bawah
@@ -764,6 +807,26 @@ export default function ChatView({ messages, chatId, hasPendingQuestion, onOpenQ
   const closeLightbox = useCallback(() => setLightbox(null), []);
   const closePreviewFile = useCallback(() => setPreviewFile(null), []);
 
+  // Catat pesan riwayat yang sudah ada saat pindah chat / bulk-load agar tidak semua pesan ikut animasi massal
+  const animStateRef = useRef({ chatId: null, initialIds: new Set(), prevCount: 0 });
+  if (animStateRef.current.chatId !== chatId) {
+    const isFreshSingleTurn = messages.length <= 2 && messages.some((m) => m.streaming);
+    animStateRef.current = {
+      chatId,
+      initialIds: isFreshSingleTurn ? new Set() : new Set(messages.map((m, idx) => m.id ?? idx)),
+      prevCount: messages.length,
+    };
+  } else if (animStateRef.current.prevCount === 0 && messages.length > 2) {
+    // Riwayat chat admin baru selesai dimuat sekaligus
+    for (let idx = 0; idx < messages.length; idx++) {
+      animStateRef.current.initialIds.add(messages[idx].id ?? idx);
+    }
+    animStateRef.current.prevCount = messages.length;
+  } else {
+    animStateRef.current.prevCount = messages.length;
+  }
+  const initialIds = animStateRef.current.initialIds;
+
   useEffect(() => {
     const box = boxRef.current;
     const view = viewRef.current;
@@ -772,17 +835,22 @@ export default function ChatView({ messages, chatId, hasPendingQuestion, onOpenQ
     const onScroll = () => {
       const near = checkNear();
       stickRef.current = near;
-      setAtBottom(near);
+      setAtBottom(prev => (prev === near ? prev : near));
     };
+    let resizeRaf = 0;
     const onResize = () => {
-      if (stickRef.current) {
-        box.scrollTop = box.scrollHeight;
-        setAtBottom(true);
-        return;
-      }
-      const near = checkNear();
-      if (near) stickRef.current = true;
-      setAtBottom(near);
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        if (stickRef.current) {
+          box.scrollTop = box.scrollHeight;
+          setAtBottom(true);
+          return;
+        }
+        const near = checkNear();
+        if (near) stickRef.current = true;
+        setAtBottom(prev => (prev === near ? prev : near));
+      });
     };
     box.addEventListener('scroll', onScroll, { passive: true });
     let ro = null;
@@ -792,6 +860,7 @@ export default function ChatView({ messages, chatId, hasPendingQuestion, onOpenQ
       if (view) ro.observe(view);
     }
     return () => {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       box.removeEventListener('scroll', onScroll);
       ro?.disconnect();
     };
@@ -818,43 +887,64 @@ export default function ChatView({ messages, chatId, hasPendingQuestion, onOpenQ
     if (window.scrollY) window.scrollTo(0, 0);
   }, [messages]);
 
-  const scrollToBottom = () => {
+  const scrollToBottom = useCallback(() => {
     const box = boxRef.current;
     if (!box) return;
     stickRef.current = true;
     box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
-  };
+  }, []);
+
+  const navigateLightbox = useCallback(
+    (nextIdx) => setLightbox(prev => (prev?.items ? { ...prev, index: nextIdx } : prev)),
+    [],
+  );
 
   return (
     <div className="chat-shell">
       <div className="chat-scroll" ref={boxRef}>
         <div className="chat-view" ref={viewRef}>
-          {messages.map((m, i) => (
-            <MessageItem
-              key={m.id ?? i}
-              m={m}
-              chatId={chatId}
-              hasPendingQuestion={hasPendingQuestion && i === messages.length - 1}
-              onOpenQuestion={onOpenQuestion}
-              onOpenImage={setLightbox}
-              onPreviewFile={setPreviewFile}
-            />
-          ))}
+          {messages.map((m, i) => {
+            const key = m.id ?? i;
+            const animate = !m.fromHistory && !initialIds.has(key);
+            return (
+              <MessageItem
+                key={key}
+                m={m}
+                chatId={chatId}
+                animate={animate}
+                hasPendingQuestion={hasPendingQuestion && i === messages.length - 1}
+                onOpenQuestion={onOpenQuestion}
+                onOpenImage={setLightbox}
+                onPreviewFile={setPreviewFile}
+              />
+            );
+          })}
         </div>
       </div>
-      {!atBottom && (
-        <div className="scroll-bottom-wrap">
-          <button type="button" className="scroll-bottom" onClick={scrollToBottom} aria-label="Ke pesan terbaru">
-            <ArrowDown size={18} />
-          </button>
-        </div>
-      )}
-      <ImageLightbox
-        item={lightbox}
-        onClose={closeLightbox}
-        onNavigate={(nextIdx) => setLightbox(prev => (prev?.items ? { ...prev, index: nextIdx } : prev))}
-      />
-      <FilePreviewModal file={previewFile} onClose={closePreviewFile} />
+      <div className="scroll-bottom-wrap">
+        <button
+          type="button"
+          className={'scroll-bottom' + (atBottom ? ' hidden' : '')}
+          onClick={scrollToBottom}
+          tabIndex={atBottom ? -1 : 0}
+          aria-hidden={atBottom}
+          aria-label="Ke pesan terbaru"
+        >
+          <ArrowDown size={18} />
+        </button>
+      </div>
+      <Suspense fallback={null}>
+        {lightbox && (
+          <ImageLightbox
+            item={lightbox}
+            onClose={closeLightbox}
+            onNavigate={navigateLightbox}
+          />
+        )}
+        {previewFile && (
+          <FilePreviewModal file={previewFile} onClose={closePreviewFile} />
+        )}
+      </Suspense>
     </div>
   );
-}
+});

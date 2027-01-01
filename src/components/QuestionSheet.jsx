@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { Check } from 'lucide-react';
 import BottomSheet from './BottomSheet';
 import RippleButton from './RippleButton.jsx';
@@ -6,7 +6,7 @@ import RippleButton from './RippleButton.jsx';
 // Pop-up pertanyaan interaktif AI (ask_question / ACP elicitation) — bergaya mirip ModelSheet.
 // Menutup sheet (X / tap luar) hanya menyembunyikan sementara agar user bisa membaca riwayat chat;
 // untuk melewati pertanyaan secara eksplisit gunakan tombol "Lewati".
-export default function QuestionSheet({ open, question, onMinimize, onSubmit, onSkip }) {
+export default memo(function QuestionSheet({ open, question, onMinimize, onSubmit, onSkip }) {
   const [draft, setDraft] = useState({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -230,4 +230,4 @@ export default function QuestionSheet({ open, question, onMinimize, onSubmit, on
       )}
     </BottomSheet>
   );
-}
+});

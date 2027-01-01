@@ -1,21 +1,23 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { lazy, Suspense, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { MessageCircleQuestion, Loader } from 'lucide-react';
 import './App.css';
 import Header from './components/Header';
 import Welcome from './components/Welcome';
-import ChatView from './components/ChatView';
 import ChatInput from './components/ChatInput';
 import Drawer from './components/Drawer';
 import AttachSheet from './components/AttachSheet';
 import ModelSheet from './components/ModelSheet';
 import QuestionSheet from './components/QuestionSheet';
-import SettingsSheet from './components/SettingsSheet';
-import AccountSheet from './components/AccountSheet';
 import AuthGate from './components/AuthGate';
-import ImageEditor from './components/ImageEditor';
-import ImageLightbox from './components/ImageLightbox';
-import LibraryView from './components/LibraryView';
 import { isEditableImage } from './services/imageEdit';
+
+const preloadChatView = () => import('./components/ChatView');
+const ChatView = lazy(preloadChatView);
+const SettingsSheet = lazy(() => import('./components/SettingsSheet'));
+const AccountSheet = lazy(() => import('./components/AccountSheet'));
+const ImageEditor = lazy(() => import('./components/ImageEditor'));
+const ImageLightbox = lazy(() => import('./components/ImageLightbox'));
+const LibraryView = lazy(() => import('./components/LibraryView'));
 import { installNativeImeBridge } from './utils/nativeIme';
 import {
   applyThoughtToParts, applyStepToParts, applyDeltaToParts, appendFooterToParts, finalizePartsOnDone,
@@ -71,7 +73,10 @@ export default function App() {
   const [dismissedQuestionId, setDismissedQuestionId] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [mountedLazy, setMountedLazy] = useState({ settings: false, account: false });
   const [account, setAccount] = useState(null);
+  const appRef = useRef(null);
+  const edgeSwipeRef = useRef(null);
   // Daftar chat dari VPS khusus mode admin (disimpan di memori saja, TIDAK pernah ditulis ke localStorage)
   const [adminChats, setAdminChats] = useState([]);
   const [adminRefreshing, setAdminRefreshing] = useState(false);
@@ -186,6 +191,17 @@ export default function App() {
 
   // Sinkronisasi animasi keyboard (IME) per-frame dari APK Android
   useEffect(() => installNativeImeBridge(), []);
+
+  // Preload chunk ChatView + Markdown di waktu luang setelah layar awal tampil agar buka chat tetap instan
+  useEffect(() => {
+    if (authed !== true) return;
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(() => { preloadChatView().catch(() => {}); }, { timeout: 1500 });
+      return () => window.cancelIdleCallback?.(id);
+    }
+    const t = setTimeout(() => { preloadChatView().catch(() => {}); }, 350);
+    return () => clearTimeout(t);
+  }, [authed]);
 
   // Handler tombol Back Android (dipanggil oleh APK native sebelum keluar)
   const uiLayersRef = useRef({});
@@ -558,13 +574,94 @@ export default function App() {
     let lastSeq = -1;
     let needReset = resetOnFirstEvent;
 
+    // Coalesce event streaming (`delta` & `thought`) per animation frame (60/120fps) agar UI tetap mulus
+    // tanpa pernah mengubah urutan kronologis terhadap `step` / `status` / `question` / `done`.
+    let pendingStream = [];
+    let flushRaf = 0;
+    let flushTimer = 0;
+    let lastMetaDetail = '';
+
+    const cancelPendingFlush = () => {
+      if (flushRaf) { cancelAnimationFrame(flushRaf); flushRaf = 0; }
+      if (flushTimer) { clearTimeout(flushTimer); flushTimer = 0; }
+    };
+
+    const flushStream = () => {
+      cancelPendingFlush();
+      if (!pendingStream.length) return;
+      const batch = pendingStream;
+      pendingStream = [];
+      let finalStatus = null;
+      upd(m => {
+        let content = m.content || '';
+        let steps = m.steps || [];
+        let stepsCopied = false;
+        let parts = m.parts;
+        let status = m.status;
+        for (const item of batch) {
+          if (item.type === 'thought') {
+            if (!stepsCopied) { steps = steps.slice(); stepsCopied = true; }
+            const k = steps.findIndex(s => s.id === item.id);
+            if (k >= 0) steps[k] = { ...steps[k], text: (steps[k].text || '') + item.text };
+            else steps.push({ id: item.id, kind: 'think', label: 'Berpikir', text: item.text, status: 'running' });
+            parts = applyThoughtToParts(parts, { id: item.id, text: item.text });
+            status = 'Berpikir…';
+          } else if (item.type === 'delta') {
+            content += item.text;
+            parts = applyDeltaToParts(parts, item.text);
+            status = 'Menulis jawaban…';
+          }
+        }
+        finalStatus = status;
+        return { content, steps, parts, status };
+      });
+      if (isServer && finalStatus && finalStatus !== lastMetaDetail) {
+        lastMetaDetail = finalStatus;
+        updMeta({ jobStatus: 'running', jobDetail: finalStatus });
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (flushRaf || flushTimer) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        flushTimer = setTimeout(flushStream, 80);
+      } else {
+        flushRaf = requestAnimationFrame(flushStream);
+      }
+    };
+
     const onEvent = (ev) => {
       if (typeof ev.seq === 'number') {
         if (ev.seq <= lastSeq) return; // event duplikat saat replay
         lastSeq = ev.seq;
         try { window.AntiGPTNative?.updateJobSeq?.(id, lastSeq); } catch {}
       }
-      if (needReset) { needReset = false; clearChatQuestion(id); upd(() => ({ content: '', steps: [], parts: [] })); }
+      if (needReset) {
+        needReset = false;
+        cancelPendingFlush();
+        pendingStream = [];
+        lastMetaDetail = '';
+        clearChatQuestion(id);
+        upd(() => ({ content: '', steps: [], parts: [] }));
+      }
+      if (ev.type === 'thought') {
+        const last = pendingStream[pendingStream.length - 1];
+        if (last && last.type === 'thought' && last.id === ev.id) last.text += ev.text;
+        else pendingStream.push({ type: 'thought', id: ev.id, text: ev.text });
+        scheduleFlush();
+        return;
+      }
+      if (ev.type === 'delta') {
+        const last = pendingStream[pendingStream.length - 1];
+        if (last && last.type === 'delta') last.text += ev.text;
+        else pendingStream.push({ type: 'delta', text: ev.text });
+        scheduleFlush();
+        return;
+      }
+
+      // Event struktural selalu flush dulu potongan teks/thought sebelumnya agar urutan parts[] 100% persis
+      flushStream();
+
       if (ev.type === 'uploads') {
         // tempel lokasi file di server ke lampiran pesan user (urutan sama dengan saat dikirim)
         storeUpdateLastUserMessage(id, m => {
@@ -576,24 +673,20 @@ export default function App() {
         return;
       }
       if (ev.type === 'queued') {
+        lastMetaDetail = 'Menunggu antrean…';
         upd(() => ({ status: 'Menunggu antrean…' }));
         updMeta({ jobStatus: 'queued', jobDetail: 'Menunggu antrean…' });
       } else if (ev.type === 'start') {
+        lastMetaDetail = 'Berpikir…';
         upd(() => ({ status: 'Berpikir…' }));
         updMeta({ jobStatus: 'running', jobDetail: 'Berpikir…' });
       } else if (ev.type === 'status' && ev.text) {
+        lastMetaDetail = ev.text;
         upd(() => ({ status: ev.text }));
         updMeta({ jobStatus: 'running', jobDetail: ev.text });
-      } else if (ev.type === 'thought') upd(m => {
-        const steps = (m.steps || []).slice();
-        const k = steps.findIndex(s => s.id === ev.id);
-        if (k >= 0) steps[k] = { ...steps[k], text: (steps[k].text || '') + ev.text };
-        else steps.push({ id: ev.id, kind: 'think', label: 'Berpikir', text: ev.text, status: 'running' });
-        const parts = applyThoughtToParts(m.parts, { id: ev.id, text: ev.text });
-        return { steps, parts, status: 'Berpikir…' };
-      });
-      else if (ev.type === 'step') {
+      } else if (ev.type === 'step') {
         const st = ev.step.status === 'running' ? ev.step.label : 'Berpikir…';
+        lastMetaDetail = st;
         upd(m => {
           const steps = (m.steps || []).map(s => (s.kind === 'think' && s.status === 'running' ? { ...s, status: 'done' } : s));
           const k = steps.findIndex(s => s.id === ev.step.id);
@@ -603,35 +696,34 @@ export default function App() {
         });
         updMeta({ jobStatus: 'running', jobDetail: st });
       } else if (ev.type === 'question' && ev.question) {
+        lastMetaDetail = 'Menunggu jawaban…';
         setPendingQuestions(prev => ({ ...prev, [id]: ev.question }));
         setDismissedQuestionId(prev => (prev === ev.question.id ? null : prev));
         upd(() => ({ status: 'Menunggu jawabanmu…' }));
         updMeta({ jobStatus: 'question', jobDetail: 'Menunggu jawaban…' });
       } else if (ev.type === 'question_done') {
+        lastMetaDetail = 'Berpikir…';
         clearChatQuestion(id, ev.id);
         upd(() => ({ status: 'Berpikir…' }));
         updMeta({ jobStatus: 'running', jobDetail: 'Berpikir…' });
-      } else if (ev.type === 'delta') {
-        upd(m => ({
-          content: (m.content || '') + ev.text,
-          parts: applyDeltaToParts(m.parts, ev.text),
-          status: 'Menulis jawaban…',
-        }));
-        updMeta({ jobStatus: 'running', jobDetail: 'Menulis jawaban…' });
       }
     };
 
-    const markCancelled = () => upd(m => ({
-      content: m.content ? m.content + '\n\n⏹️ Proses dibatalkan.' : '⏹️ Proses dibatalkan.',
-      parts: appendFooterToParts(m.parts, '⏹️ Proses dibatalkan.'),
-      streaming: false, status: 'Dibatalkan', cancelled: true,
-      durationSec: m.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000),
-    }));
+    const markCancelled = () => {
+      flushStream();
+      upd(m => ({
+        content: m.content ? m.content + '\n\n⏹️ Proses dibatalkan.' : '⏹️ Proses dibatalkan.',
+        parts: appendFooterToParts(m.parts, '⏹️ Proses dibatalkan.'),
+        streaming: false, status: 'Dibatalkan', cancelled: true,
+        durationSec: m.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000),
+      }));
+    };
 
     try {
       let res = await open(signal, onEvent);
       let tries = 0;
       while (!res.done && !res.none) {
+        flushStream();
         if (++tries > 30) throw new Error('Koneksi terputus sebelum jawaban selesai');
         upd(() => ({ status: 'Menyambung ulang…' }));
         await sleep(Math.min(1000 * tries, 5000), signal);
@@ -645,6 +737,7 @@ export default function App() {
           res = {};
         }
       }
+      flushStream();
       if (res.none) {
         upd(m => ({
           content: m.content || 'Proses sebelumnya terputus. Kirim ulang pesan untuk melanjutkan.',
@@ -664,6 +757,7 @@ export default function App() {
         durationSec: reply.durationSec ?? Math.round((Date.now() - (m.startedAt || t0)) / 1000),
       }));
     } catch (err) {
+      flushStream();
       if (signal.aborted && signal.reason === 'detach') return;
       if (err.name === 'AbortError') markCancelled();
       else upd(m => ({
@@ -673,6 +767,7 @@ export default function App() {
         durationSec: Math.round((Date.now() - (m.startedAt || t0)) / 1000),
       }));
     } finally {
+      cancelPendingFlush();
       if (abortRef.current.get(id)?.controller === controller) abortRef.current.delete(id);
       if (!(signal.aborted && signal.reason === 'detach')) {
         try { window.AntiGPTNative?.unwatchJob?.(id); } catch {}
@@ -973,6 +1068,111 @@ export default function App() {
 
   const loading = !!activeId && loadingIds.has(activeId);
 
+  // Stabilkan callback utama agar React.memo pada Header, ChatInput, ChatView, Drawer, dan Sheet bekerja optimal saat streaming
+  const handlersRef = useRef({});
+  handlersRef.current = {
+    handleSend, stopChat, newChat, selectChat, handleTogglePin, handleRename, handleDelete,
+    handleSleepSandbox, handlePick, changeModel, switchProviderOnNewChat, handleModelLockAction,
+    handleUnlockAdminFromModels, handleAnswerQuestion, handleSkipQuestion, refreshModels, refreshAdminChats,
+  };
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+
+  const openMenu = useCallback(() => setDrawerOpen(true), []);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const closeSheet = useCallback(() => setSheet(null), []);
+  const openAttach = useCallback(() => setSheet('attach'), []);
+  const openModel = useCallback(() => setSheet('model'), []);
+  const openSettings = useCallback(() => {
+    setDrawerOpen(false);
+    setMountedLazy(s => (s.settings ? s : { ...s, settings: true }));
+    setSettingsOpen(true);
+  }, []);
+  const openAccount = useCallback(() => {
+    setDrawerOpen(false);
+    setMountedLazy(s => (s.account ? s : { ...s, account: true }));
+    setAccountOpen(true);
+  }, []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const closeAccount = useCallback(() => setAccountOpen(false), []);
+  const openQuestion = useCallback(() => setDismissedQuestionId(null), []);
+  const clearAttachError = useCallback(() => setAttachError(''), []);
+  const removeAttachment = useCallback((i) => {
+    setAttachments(a => a.filter((_, j) => j !== i));
+    setAttachError('');
+  }, []);
+  const previewAttachment = useCallback((i) => {
+    const item = attachmentsRef.current[i];
+    if (item) setPreview(item);
+  }, []);
+  const goBackToChat = useCallback(() => setActiveSection('chat'), []);
+  const refreshLibrary = useCallback(() => setLibRefreshTick(t => t + 1), []);
+  const openSection = useCallback((sec) => { setActiveSection(sec); setDrawerOpen(false); }, []);
+  const onNewChatStable = useCallback(() => handlersRef.current.newChat(), []);
+  const onSendStable = useCallback((inp) => handlersRef.current.handleSend(inp), []);
+  const onStopActiveStable = useCallback(() => handlersRef.current.stopChat(activeIdRef.current), []);
+  const onStopChatStable = useCallback((id) => handlersRef.current.stopChat(id), []);
+  const onSelectChatStable = useCallback((id) => handlersRef.current.selectChat(id), []);
+  const onTogglePinStable = useCallback((id) => handlersRef.current.handleTogglePin(id), []);
+  const onRenameStable = useCallback((id, t) => handlersRef.current.handleRename(id, t), []);
+  const onDeleteStable = useCallback((id) => handlersRef.current.handleDelete(id), []);
+  const onSleepSandboxStable = useCallback((id) => handlersRef.current.handleSleepSandbox(id), []);
+  const onRefreshAdminStable = useCallback(() => handlersRef.current.refreshAdminChats(), []);
+  const onPickStable = useCallback((picked, opts) => handlersRef.current.handlePick(picked, opts), []);
+  const onOpenProviderStable = useCallback((prov) => handlersRef.current.refreshModels(prov, false), []);
+  const onRefreshProviderStable = useCallback((prov) => handlersRef.current.refreshModels(prov, true), []);
+  const onChangeModelStable = useCallback((id, prov) => handlersRef.current.changeModel(id, prov), []);
+  const onSwitchProviderNewChatStable = useCallback((prov) => handlersRef.current.switchProviderOnNewChat(prov), []);
+  const onLockActionStable = useCallback((arg) => handlersRef.current.handleModelLockAction(arg), []);
+  const onUnlockAdminStable = useCallback((k) => handlersRef.current.handleUnlockAdminFromModels(k), []);
+  const onMinimizeQuestionStable = useCallback(() => {
+    const qid = questionOpenRef.current.id;
+    if (qid) setDismissedQuestionId(qid);
+  }, []);
+  const onAnswerQuestionStable = useCallback((ans) => handlersRef.current.handleAnswerQuestion(ans), []);
+  const onSkipQuestionStable = useCallback(() => handlersRef.current.handleSkipQuestion(), []);
+  const onApiChangedStable = useCallback(() => handlersRef.current.refreshModels('api', true), []);
+
+  // Geser dari tepi kiri layar ke kanan untuk membuka Drawer (nuansa aplikasi native mobile)
+  const onAppTouchStart = useCallback((e) => {
+    if (e.touches.length !== 1) return;
+    const s = uiLayersRef.current;
+    if (s.drawerOpen || s.sheet || s.settingsOpen || s.accountOpen || s.editing || s.preview || s.questionOpen) return;
+    const target = e.target;
+    if (target?.closest?.('pre, .md-table-wrap, .att-tray, .katex-display, input, textarea, [data-no-swipe]')) return;
+    const t = e.touches[0];
+    const left = appRef.current ? appRef.current.getBoundingClientRect().left : 0;
+    if (t.clientX - left > 44) return;
+    edgeSwipeRef.current = { x: t.clientX, y: t.clientY, at: performance.now() };
+  }, []);
+
+  const onAppTouchMove = useCallback((e) => {
+    const sw = edgeSwipeRef.current;
+    if (!sw || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - sw.x;
+    const dy = t.clientY - sw.y;
+    if (Math.abs(dy) > 26 && Math.abs(dy) > Math.abs(dx)) {
+      edgeSwipeRef.current = null;
+      return;
+    }
+    if (dx >= 56 && dx > Math.abs(dy) * 1.45 && performance.now() - sw.at < 700) {
+      edgeSwipeRef.current = null;
+      setDrawerOpen(true);
+    }
+  }, []);
+
+  const onAppTouchEnd = useCallback(() => { edgeSwipeRef.current = null; }, []);
+
+  const listsByProvider = useMemo(
+    () => ({ agy: decoratedModels, kiro: decoratedKiroModels, api: decoratedApiModels }),
+    [decoratedModels, decoratedKiroModels, decoratedApiModels],
+  );
+  const refreshingByProvider = useMemo(
+    () => ({ agy: modelsRefreshing, kiro: kiroModelsRefreshing, api: apiModelsRefreshing }),
+    [modelsRefreshing, kiroModelsRefreshing, apiModelsRefreshing],
+  );
+
   if (authed === null) return <div className="app" />;
   if (authed === false) return <AuthGate onSuccess={() => setAuthed(true)} />;
 
@@ -983,24 +1183,33 @@ export default function App() {
       : (active?.title ?? 'AntiGPT');
 
   return (
-    <div className="app">
+    <div
+      ref={appRef}
+      className="app"
+      onTouchStart={onAppTouchStart}
+      onTouchMove={onAppTouchMove}
+      onTouchEnd={onAppTouchEnd}
+      onTouchCancel={onAppTouchEnd}
+    >
       <Header
         title={headerTitle}
-        onMenu={() => setDrawerOpen(true)}
-        onNewChat={newChat}
-        onBack={activeSection !== 'chat' ? () => setActiveSection('chat') : undefined}
-        onRefresh={activeSection !== 'chat' ? () => setLibRefreshTick(t => t + 1) : undefined}
+        onMenu={openMenu}
+        onNewChat={onNewChatStable}
+        onBack={activeSection !== 'chat' ? goBackToChat : undefined}
+        onRefresh={activeSection !== 'chat' ? refreshLibrary : undefined}
       />
 
       <main className="content">
         {activeSection !== 'chat' ? (
-          <LibraryView
-            scope={activeSection}
-            chats={visibleChats}
-            isAdminView={isAdminView}
-            refreshTick={libRefreshTick}
-            onOpenChat={(cid) => selectChat(cid)}
-          />
+          <Suspense fallback={<div className="chat-loading-state"><Loader size={18} className="spin" /><span>Memuat…</span></div>}>
+            <LibraryView
+              scope={activeSection}
+              chats={visibleChats}
+              isAdminView={isAdminView}
+              refreshTick={libRefreshTick}
+              onOpenChat={onSelectChatStable}
+            />
+          </Suspense>
         ) : active ? (
           isAdminView && loadingChatId === active.id && !(active.messages?.length) ? (
             <div className="chat-loading-state">
@@ -1008,12 +1217,14 @@ export default function App() {
               <span>Memuat riwayat obrolan…</span>
             </div>
           ) : (
-            <ChatView
-              messages={active.messages || []}
-              chatId={active.id}
-              hasPendingQuestion={!!activeQuestion}
-              onOpenQuestion={() => setDismissedQuestionId(null)}
-            />
+            <Suspense fallback={<div className="chat-loading-state"><Loader size={18} className="spin" /><span>Memuat obrolan…</span></div>}>
+              <ChatView
+                messages={active.messages || []}
+                chatId={active.id}
+                hasPendingQuestion={!!activeQuestion}
+                onOpenQuestion={openQuestion}
+              />
+            </Suspense>
           )
         ) : <Welcome />}
       </main>
@@ -1024,7 +1235,7 @@ export default function App() {
             <button
               type="button"
               className="question-banner"
-              onClick={() => setDismissedQuestionId(null)}
+              onClick={openQuestion}
             >
               <MessageCircleQuestion size={18} />
               <span className="question-banner-text">
@@ -1037,12 +1248,12 @@ export default function App() {
           <ChatInput
             isNewChat={!active}
             modelName={modelName} attachments={attachments}
-            attachError={attachError} onClearAttachError={() => setAttachError('')}
-            onRemoveAttachment={(i) => { setAttachments(a => a.filter((_, j) => j !== i)); setAttachError(''); }}
-            onPreviewAttachment={(i) => setPreview(attachments[i])}
-            onSend={handleSend} onStop={() => stopChat(activeId)} disabled={loading}
+            attachError={attachError} onClearAttachError={clearAttachError}
+            onRemoveAttachment={removeAttachment}
+            onPreviewAttachment={previewAttachment}
+            onSend={onSendStable} onStop={onStopActiveStable} disabled={loading}
             onPrepare={handlePrepareInput}
-            onOpenAttach={() => setSheet('attach')} onOpenModel={() => setSheet('model')}
+            onOpenAttach={openAttach} onOpenModel={openModel}
           />
         </div>
       )}
@@ -1051,74 +1262,86 @@ export default function App() {
         open={drawerOpen} chats={visibleChats} activeId={activeId}
         activeSection={activeSection}
         isAdmin={isAdminView} loadingIds={loadingIds}
-        onRefresh={() => refreshAdminChats()} refreshing={adminRefreshing}
-        onClose={() => setDrawerOpen(false)}
-        onSelect={selectChat}
-        onOpenSection={(sec) => { setActiveSection(sec); setDrawerOpen(false); }}
-        onNewChat={newChat} onTogglePin={handleTogglePin} onRename={handleRename}
-        onDelete={handleDelete}
-        onSleepSandbox={handleSleepSandbox}
-        onStopChat={stopChat}
-        onOpenSettings={() => { setDrawerOpen(false); setSettingsOpen(true); }}
-        onOpenAccount={() => { setDrawerOpen(false); setAccountOpen(true); }}
+        onRefresh={onRefreshAdminStable} refreshing={adminRefreshing}
+        onClose={closeDrawer}
+        onSelect={onSelectChatStable}
+        onOpenSection={openSection}
+        onNewChat={onNewChatStable} onTogglePin={onTogglePinStable} onRename={onRenameStable}
+        onDelete={onDeleteStable}
+        onSleepSandbox={onSleepSandboxStable}
+        onStopChat={onStopChatStable}
+        onOpenSettings={openSettings}
+        onOpenAccount={openAccount}
         loggedIn={!!(account?.loggedIn || account?.kiro?.loggedIn || account?.api?.configured)}
       />
 
-      <AttachSheet open={sheet === 'attach'} onClose={() => setSheet(null)}
-        limits={uploadLimits} onPick={handlePick} />
+      <AttachSheet open={sheet === 'attach'} onClose={closeSheet}
+        limits={uploadLimits} onPick={onPickStable} />
 
-      <ImageLightbox item={preview} onClose={closePreview}
-        onEdit={preview && isEditableImage(preview) ? () => {
-          const index = attachments.indexOf(preview);
-          setPreview(null);
-          if (index >= 0) setEditing({ item: preview, index });
-        } : undefined} />
+      <Suspense fallback={null}>
+        {preview && (
+          <ImageLightbox item={preview} onClose={closePreview}
+            onEdit={isEditableImage(preview) ? () => {
+              const index = attachments.indexOf(preview);
+              setPreview(null);
+              if (index >= 0) setEditing({ item: preview, index });
+            } : undefined} />
+        )}
 
-      <ImageEditor item={editing?.item} onDone={finishEdit} onError={failEdit}
-        onCancel={() => setEditing(null)} />
+        {editing?.item && (
+          <ImageEditor item={editing.item} onDone={finishEdit} onError={failEdit}
+            onCancel={() => setEditing(null)} />
+        )}
+      </Suspense>
 
       <ModelSheet
         open={sheet === 'model'}
-        onClose={() => setSheet(null)}
+        onClose={closeSheet}
         provider={chatProvider}
         lockedProvider={isChatLocked ? chatProvider : null}
         model={chatModel}
-        listsByProvider={{ agy: decoratedModels, kiro: decoratedKiroModels, api: decoratedApiModels }}
-        refreshingByProvider={{ agy: modelsRefreshing, kiro: kiroModelsRefreshing, api: apiModelsRefreshing }}
+        listsByProvider={listsByProvider}
+        refreshingByProvider={refreshingByProvider}
         isAdmin={canManageModels}
         adminEnabled={!!account?.adminEnabled}
-        onOpenProvider={(prov) => refreshModels(prov, false)}
-        onRefreshProvider={(prov) => refreshModels(prov, true)}
-        onChangeModel={changeModel}
-        onSwitchProviderNewChat={switchProviderOnNewChat}
-        onLockAction={handleModelLockAction}
-        onUnlockAdmin={handleUnlockAdminFromModels}
+        onOpenProvider={onOpenProviderStable}
+        onRefreshProvider={onRefreshProviderStable}
+        onChangeModel={onChangeModelStable}
+        onSwitchProviderNewChat={onSwitchProviderNewChatStable}
+        onLockAction={onLockActionStable}
+        onUnlockAdmin={onUnlockAdminStable}
       />
 
       <QuestionSheet
         open={questionOpen}
         question={activeQuestion}
-        onMinimize={() => activeQuestion && setDismissedQuestionId(activeQuestion.id)}
-        onSubmit={handleAnswerQuestion}
-        onSkip={handleSkipQuestion}
+        onMinimize={onMinimizeQuestionStable}
+        onSubmit={onAnswerQuestionStable}
+        onSkip={onSkipQuestionStable}
       />
 
-      <SettingsSheet
-        open={settingsOpen} onClose={() => setSettingsOpen(false)}
-        theme={theme} onChangeTheme={setTheme}
-        font={font} onChangeFont={setFont}
-        accountEmail={account?.email}
-        kiroEmail={account?.kiro?.email}
-        apiEmail={account?.api?.email}
-        defaultProvider={chatProvider}
-      />
+      <Suspense fallback={null}>
+        {(mountedLazy.settings || settingsOpen) && (
+          <SettingsSheet
+            open={settingsOpen} onClose={closeSettings}
+            theme={theme} onChangeTheme={setTheme}
+            font={font} onChangeFont={setFont}
+            accountEmail={account?.email}
+            kiroEmail={account?.kiro?.email}
+            apiEmail={account?.api?.email}
+            defaultProvider={chatProvider}
+          />
+        )}
 
-      <AccountSheet
-        open={accountOpen}
-        onClose={() => setAccountOpen(false)}
-        onChanged={setAccount}
-        onApiChanged={() => refreshModels('api', true)}
-      />
+        {(mountedLazy.account || accountOpen) && (
+          <AccountSheet
+            open={accountOpen}
+            onClose={closeAccount}
+            onChanged={setAccount}
+            onApiChanged={onApiChangedStable}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

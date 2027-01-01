@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Play, Download, ExternalLink, Copy, Check, Search, X, Loader,
   File, FileArchive, FileText, FileCode, FileJson, FileSpreadsheet,
@@ -7,8 +7,9 @@ import {
 import { chatFileUrl, chatImageUrl, chatMediaUrl, getLibraryItems } from '../services/ai';
 import { splitTextWithLinks } from '../utils/linkify';
 import { fileExt, formatSize } from './AttachmentTray.jsx';
-import ImageLightbox from './ImageLightbox.jsx';
-import FilePreviewModal from './FilePreviewModal.jsx';
+
+const ImageLightbox = lazy(() => import('./ImageLightbox.jsx'));
+const FilePreviewModal = lazy(() => import('./FilePreviewModal.jsx'));
 
 const TABS = [
   { id: 'media', label: 'Media' },
@@ -525,15 +526,21 @@ export default function LibraryView({ scope, chats, isAdminView = false, refresh
         )}
       </div>
 
-      <ImageLightbox
-        item={lightbox}
-        onClose={() => setLightbox(null)}
-        onNavigate={(nextIdx) => setLightbox(prev => (prev?.items ? { ...prev, index: nextIdx } : prev))}
-      />
-      <FilePreviewModal
-        file={previewFile}
-        onClose={() => setPreviewFile(null)}
-      />
+      <Suspense fallback={null}>
+        {lightbox && (
+          <ImageLightbox
+            item={lightbox}
+            onClose={() => setLightbox(null)}
+            onNavigate={(nextIdx) => setLightbox(prev => (prev?.items ? { ...prev, index: nextIdx } : prev))}
+          />
+        )}
+        {previewFile && (
+          <FilePreviewModal
+            file={previewFile}
+            onClose={() => setPreviewFile(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
